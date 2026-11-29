@@ -1,26 +1,36 @@
 # H4_T3 Worker source and operations
 
 ## Source of truth
-- `worker.js` is the module entrypoint currently deployed as Cloudflare Worker `hussain`.
-- The existing `H.js` and `hussain.js` files are older snapshots and are not the active deployed entrypoint.
-- Do not deploy the old snapshots over the active Worker.
+- `worker.js` is the active Cloudflare Worker `hussain` entrypoint.
+- The existing `H.js` and `hussain.js` files are older snapshots and are not the deployed entrypoint. Do not deploy them over the active Worker.
 
-## Runtime bindings
+## Production bindings
 - `BOT_TOKEN`: Cloudflare secret; never commit.
-- `WEBHOOK_SECRET`: Cloudflare secret; must match Telegram's webhook secret token.
+- `WEBHOOK_SECRET`: Cloudflare secret; never commit.
 - `ADMIN_IDS`: Cloudflare plain-text binding.
 - `DB`: Cloudflare D1 binding.
 - `FILES_KV`: Cloudflare KV binding.
 
-## Operational notes
-- Campaigns should page recipient IDs from D1 in bounded batches. Existing campaigns with a KV cursor should be allowed to finish on their legacy cursor path.
-- CSV exports should read users and campaigns from D1 where available and retain KV fallback only for migration compatibility.
-- File-level metrics are reconciled using the greater of the persisted KV counter and durable D1 aggregate, avoiding double counting.
-- Webhook verification must fail closed once `WEBHOOK_SECRET` is provisioned. Telegram must send `X-Telegram-Bot-Api-Secret-Token` matching that secret.
-- Never store tokens, secrets, or personal data in Git.
+## Security and data handling
+- Telegram webhook verification now fails closed when `WEBHOOK_SECRET` is missing or the `X-Telegram-Bot-Api-Secret-Token` header does not match.
+- The Worker scheduled handler configures Telegram's webhook to the active workers.dev URL with the secret token and only the update types handled by this bot.
+- CSV cells beginning with spreadsheet formula characters are prefixed to prevent formula execution when opened in spreadsheet software.
+- Never store tokens, secrets, or unnecessary personal data in Git.
+
+## KV and D1 migration
+- New user-targeted campaigns page recipients from D1 using stable keyset pagination in bounded batches.
+- Existing campaigns with legacy KV cursors continue on their original KV path until completion; they are not rewritten mid-flight.
+- User and campaign exports read from D1 where available and keep KV fallback for migration compatibility.
+- File-level metrics reconcile the larger of the existing KV counter and durable D1 aggregate per file to avoid double counting.
 
 ## Deployment safety
 1. Upload a new Worker version and confirm Cloudflare accepts it.
-2. Deploy the version only after checking its bindings.
-3. Verify webhook delivery, D1 reads/writes, KV content reads, campaign batching, and CSV export.
-4. Roll back by deploying the previous known-good Worker version if health checks fail.
+2. Verify bindings, especially both secrets, D1, and KV.
+3. Deploy only after version validation.
+4. Verify webhook delivery, D1 reads/writes, KV content reads, campaign batching, and CSV export.
+5. Roll back by deploying the previous known-good Worker version if health checks fail.
+
+## Current production release
+- Worker: `hussain`
+- Deployed version: `32`
+- Release focus: webhook secret enforcement, D1 campaign pagination, D1/KV metric reconciliation.
