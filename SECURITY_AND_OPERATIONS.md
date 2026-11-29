@@ -1,7 +1,7 @@
 # H4_T3 Worker source and operations
 
 ## Source of truth
-- `worker.js` is the active Cloudflare Worker `hussain` entrypoint.
+- `worker.js` is the active Cloudflare Worker `hussain` entrypoint, synced from the deployed production version.
 - The existing `H.js` and `hussain.js` files are older snapshots and are not the deployed entrypoint. Do not deploy them over the active Worker.
 
 ## Production bindings
@@ -12,16 +12,16 @@
 - `FILES_KV`: Cloudflare KV binding.
 
 ## Security and data handling
-- Telegram webhook verification now fails closed when `WEBHOOK_SECRET` is missing or the `X-Telegram-Bot-Api-Secret-Token` header does not match.
-- The Worker scheduled handler configures Telegram's webhook to the active workers.dev URL with the secret token and only the update types handled by this bot.
-- CSV cells beginning with spreadsheet formula characters are prefixed to prevent formula execution when opened in spreadsheet software.
+- Telegram webhook verification fails closed when `WEBHOOK_SECRET` is missing or the `X-Telegram-Bot-Api-Secret-Token` header does not match.
+- The scheduled handler configures Telegram's webhook to the active workers.dev URL with the secret token and only the update types handled by this bot.
+- Admin callback actions are checked against `ADMIN_IDS`.
 - Never store tokens, secrets, or unnecessary personal data in Git.
 
 ## KV and D1 migration
 - New user-targeted campaigns page recipients from D1 using stable keyset pagination in bounded batches.
 - Existing campaigns with legacy KV cursors continue on their original KV path until completion; they are not rewritten mid-flight.
-- User and campaign exports read from D1 where available and keep KV fallback for migration compatibility.
-- File-level metrics reconcile the larger of the existing KV counter and durable D1 aggregate per file to avoid double counting.
+- File-level statistics reconcile the larger of the existing KV counter and durable D1 aggregate per file to avoid double counting.
+- The current CSV export still uses its legacy KV scans; migrating that export to D1 is a remaining optimization.
 
 ## Deployment safety
 1. Upload a new Worker version and confirm Cloudflare accepts it.
