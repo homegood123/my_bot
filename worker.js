@@ -1458,7 +1458,7 @@ async function queueCampaign(env, campaign) {
   campaign.createdAt = campaign.createdAt || Date.now();
   campaign.sent = Number(campaign.sent || 0);
   campaign.failed = Number(campaign.failed || 0);
-  campaign.cursor = null;
+  campaign.cursor = d1Available(env) && campaign.target !== "channel" ? "d1:" : null;
   campaign.pendingUserKeys = [];
   campaign.pendingUserIndex = 0;
   campaign.usersListComplete = false;
@@ -1519,24 +1519,27 @@ async function processCampaign(env, campaign) {
           campaign.cursor = null;
           break;
         }
-        const page = await env.FILES_KV.list({
-          prefix: "user:", limit: 1000,
-          ...(campaign.cursor ? { cursor: campaign.cursor } : {})
-        });
-        campaign.pendingUserKeys = page.keys.map(k => k.name);
-        campaign.pendingUserIndex = 0;
-        campaign.cursor = page.list_complete ? null : page.cursor;
-        campaign.usersListComplete = Boolean(page.list_complete);
-        if (!campaign.pendingUserKeys.length) {
-          campaign.usersDone = campaign.usersListComplete;
-          await saveCampaign(env, campaign);
-          if (campaign.usersDone) break;
-          continue;
+        if (typeof campaign.cursor === "string" && campaign.cursor.startsWith("d1:")) {
+          const afterId = campaign.cursor.slice(3);
+          const users = await d1All(env, "SELECT telegram_id AS id FROM users WHERE telegram_id>? ORDER BY telegram_id LIMIT 1000", afterId);
+          if (!users) { campaign.status = "paused_error"; campaign.lastError = "d1_user_pagination_failed"; await saveCampaign(env, campaign); return false; }
+          campaign.pendingUserKeys = users.map(user => String(user.id));
+          campaign.pendingUserIndex = 0;
+          campaign.usersListComplete = users.length < 1000;
+          if (users.length) campaign.cursor = "d1:" + String(users[users.length - 1].id);
+        } else {
+          const page = await env.FILES_KV.list({ prefix: "user:", limit: 1000, ...(campaign.cursor ? { cursor: campaign.cursor } : {}) });
+          campaign.pendingUserKeys = page.keys.map(k => k.name);
+          campaign.pendingUserIndex = 0;
+          campaign.cursor = page.list_complete ? null : page.cursor;
+          campaign.usersListComplete = Boolean(page.list_complete);
         }
+        if (!campaign.pendingUserKeys.length) { campaign.usersDone = campaign.usersListComplete; await saveCampaign(env, campaign); if (campaign.usersDone) break; continue; }
       }
 
       const keyName = campaign.pendingUserKeys[campaign.pendingUserIndex];
-      const user = await env.FILES_KV.get(keyName, "json");
+      const useD1Users = typeof campaign.cursor === "string" && campaign.cursor.startsWith("d1:");
+      const user = useD1Users ? await d1First(env, "SELECT telegram_id AS id, first_name, username, blocked, first_seen, last_seen FROM users WHERE telegram_id=?", String(keyName)) : await env.FILES_KV.get(keyName, "json");
       if (campaign.retryMode && user?.id) {
         const previous = await getCampaignRecipientStatus(env,campaign.id,user.id);
         if (!previous || !["failed","retry"].includes(previous.status)) {
@@ -1569,8 +1572,7 @@ async function processCampaign(env, campaign) {
           await recordCampaignRecipient(env, campaign.id, user.id, "failed", result?.description || "send_failed", user);
           if (String(result?.description || "").includes("bot was blocked") || String(result?.description || "").includes("user is deactivated")) {
             user.blocked = true;
-            try { await env.FILES_KV.put(keyName, JSON.stringify(user)); }
-            catch (error) { console.error("Could not mark blocked user:", error?.message || error); }
+            if (!useD1Users) { try { await env.FILES_KV.put(keyName, JSON.stringify(user)); } catch (error) { console.error("Could not mark blocked user:", error?.message || error); } }
             await d1Run(env, "UPDATE users SET blocked=1, updated_at=? WHERE telegram_id=?", Date.now(), String(user.id));
           }
         }
@@ -1628,18 +1630,20 @@ async function showOneTimeReplyKeyboard(env, chatId, userId = null) {
 
 async function countFileStats(env) {
   const cfg = await config(env);
+  const metricRows = d1Available(env) ? await d1All(env, "SELECT file_id, metric, SUM(count) AS total FROM file_metrics GROUP BY file_id, metric") : null;
+  const metricMap = new Map();
+  for (const row of metricRows || []) { if (!metricMap.has(String(row.file_id))) metricMap.set(String(row.file_id), {}); metricMap.get(String(row.file_id))[row.metric] = Number(row.total || 0); }
   let totalFiles = 0, published = 0, hidden = 0, scheduled = 0, sends = 0, shares = 0, protectedFiles = 0;
   const top = [];
-  for (const category of cfg.categories) {
-    const files = await getFiles(env, category.id);
-    for (const f of files) {
-      totalFiles++;
-      if (f.status === "hidden") hidden++;
-      else if (f.status === "scheduled") scheduled++;
-      else published++;
-      sends += Number(f.sends || 0); shares += Number(f.shares || 0);
-      top.push({ title: f.title || "ملف", opens: Number(f.opens || 0), sends: Number(f.sends || 0) });
-    }
+  for (const category of cfg.categories) for (const f of await getFiles(env, category.id)) {
+    totalFiles++;
+    if (f.status === "hidden") hidden++; else if (f.status === "scheduled") scheduled++; else published++;
+    const durable = metricMap.get(String(f.id)) || {};
+    const fileSends = Math.max(Number(f.sends || 0), Number(durable.sends || 0));
+    const fileShares = Math.max(Number(f.shares || 0), Number(durable.shares || 0));
+    const fileOpens = Math.max(Number(f.opens || 0), Number(durable.opens || 0));
+    sends += fileSends; shares += fileShares;
+    top.push({ title: f.title || "ملف", opens: fileOpens, sends: fileSends });
   }
   const codes = await getContentCodes(env);
   protectedFiles = new Set(codes.filter(x => x.active !== false && x.targetType === "file").map(x => x.targetId)).size;
@@ -3123,6 +3127,19 @@ export default {
   async scheduled(controller, env, ctx) {
     const now = Date.now();
     try {
+      if (env.WEBHOOK_SECRET && await ensureSystemSchema(env)) {
+        const configured = await d1First(env, "SELECT state_value FROM h4_system_state WHERE state_key='webhook_secret_configured'");
+        if (!configured) {
+          const result = await tg(env, "setWebhook", { url: "https://hussain.hosenaliraqi3.workers.dev", secret_token: env.WEBHOOK_SECRET, allowed_updates: ["message", "callback_query"] });
+          if (result?.ok) {
+            await d1Run(env, "INSERT INTO h4_system_state(state_key,state_value,updated_at) VALUES('webhook_secret_configured','1',?) ON CONFLICT(state_key) DO UPDATE SET state_value='1',updated_at=excluded.updated_at", now);
+            await monitorLog(env, "low", "security", "webhook_secret_configured", "Telegram webhook secret configured successfully");
+          } else {
+            await monitorLog(env, "critical", "security", "webhook_secret_setup_failed", result?.description || "Telegram setWebhook failed");
+            await notifyAdminsOnce(env, "فشل تأمين Webhook", result?.description || "Telegram setWebhook failed");
+          }
+        }
+      }
       if (await ensureSystemSchema(env)) {
         const tick = await d1First(env, "SELECT state_value FROM h4_system_state WHERE state_key='monitor_last_check'");
         if (!tick || now - Number(tick.state_value || 0) >= 6 * 60 * 60 * 1000) {
@@ -3175,10 +3192,14 @@ export default {
     if (!env.BOT_TOKEN || !env.FILES_KV || !env.ADMIN_IDS) {
       return new Response("Missing Worker configuration", { status: 500 });
     }
-    if (env.WEBHOOK_SECRET && request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
-      return new Response("Forbidden", { status: 403 });
+    if (!env.WEBHOOK_SECRET) {
+      await monitorLog(env, "critical", "security", "webhook_secret_missing", "Webhook secret is not configured");
+      return new Response("Webhook security is not configured", { status: 503 });
     }
-
+    if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response("Forbidden", { status: 403 });
+    if (!(request.headers.get("content-type") || "").toLowerCase().includes("application/json")) return new Response("Unsupported Media Type", { status: 415 });
+    const contentLength = Number(request.headers.get("content-length") || 0);
+    if (contentLength > 1048576) return new Response("Payload Too Large", { status: 413 });
     try {
       const update = await request.json();
 
