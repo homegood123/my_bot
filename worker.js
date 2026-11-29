@@ -289,16 +289,44 @@ ${r.category} / ${r.action}
   ] });
 }
 
+function cleanTelegramUtf8(value) {
+  const input = String(value ?? "");
+  let output = "";
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xDC00 && next <= 0xDFFF) { output += input[i] + input[i + 1]; i++; }
+      else output += "\uFFFD";
+    } else if (code >= 0xDC00 && code <= 0xDFFF) output += "\uFFFD";
+    else output += input[i];
+  }
+  return output;
+}
+function sanitizeTelegramPayload(value) {
+  if (typeof value === "string") return cleanTelegramUtf8(value);
+  if (Array.isArray(value)) return value.map(sanitizeTelegramPayload);
+  if (value && typeof value === "object") {
+    const clean = {};
+    for (const [key, item] of Object.entries(value)) clean[key] = sanitizeTelegramPayload(item);
+    if (Array.isArray(clean.inline_keyboard)) clean.inline_keyboard = clean.inline_keyboard.map(row => Array.isArray(row) ? row.map(button => {
+      if (!button || typeof button !== "object") return button;
+      const next = { ...button };
+      if (typeof next.text === "string") next.text = Array.from(next.text).slice(0, 64).join("") || "·";
+      return next;
+    }) : row);
+    return clean;
+  }
+  return value;
+}
 async function tg(env, method, body) {
   try {
-    const res = await fetch(
-      `https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      }
-    );
+    const safeBody = sanitizeTelegramPayload(body);
+    const res = await fetch("https://api.telegram.org/bot" + env.BOT_TOKEN + "/" + method, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify(safeBody)
+    });
     const data = await res.json();
     if (!data.ok) {
       console.error(method, data.description);
@@ -410,20 +438,44 @@ async function saveConfig(env, cfg) {
   return env.FILES_KV.put(CONFIG_KEY, JSON.stringify(cfg));
 }
 
+let H4_CONTENT_SCHEMA_READY = false;
+async function ensureContentStore(env) {
+  if (!d1Available(env)) throw new Error("D1 binding DB is required for content storage");
+  if (H4_CONTENT_SCHEMA_READY) return;
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS h4_content_store (store_key TEXT PRIMARY KEY, json_value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT (unixepoch()*1000))").run();
+  H4_CONTENT_SCHEMA_READY = true;
+}
+async function readContentJson(env, key, legacyKvKey, fallbackValue) {
+  await ensureContentStore(env);
+  const row = await env.DB.prepare("SELECT json_value FROM h4_content_store WHERE store_key=?").bind(key).first();
+  if (row && typeof row.json_value === "string") return JSON.parse(row.json_value);
+  if (legacyKvKey && env.FILES_KV) {
+    const legacy = await env.FILES_KV.get(legacyKvKey, "json");
+    if (legacy !== null && legacy !== undefined) {
+      await writeContentJson(env, key, legacy);
+      return legacy;
+    }
+  }
+  return fallbackValue;
+}
+async function writeContentJson(env, key, value) {
+  await ensureContentStore(env);
+  const json = JSON.stringify(value);
+  await env.DB.prepare("INSERT INTO h4_content_store(store_key,json_value,updated_at) VALUES(?,?,?) ON CONFLICT(store_key) DO UPDATE SET json_value=excluded.json_value,updated_at=excluded.updated_at").bind(key, json, Date.now()).run();
+  return true;
+}
+
 async function getItems(env, id) {
-  return (await env.FILES_KV.get(`items:${id}`, "json")) || [];
+  return (await readContentJson(env, "items:" + id, "items:" + id, [])) || [];
 }
-
 async function saveItems(env, id, items) {
-  return env.FILES_KV.put(`items:${id}`, JSON.stringify(items));
+  return writeContentJson(env, "items:" + id, items);
 }
-
 async function getFiles(env, id) {
-  return (await env.FILES_KV.get(`files:${id}`, "json")) || [];
+  return (await readContentJson(env, "files:" + id, "files:" + id, [])) || [];
 }
-
 async function saveFiles(env, id, files) {
-  return env.FILES_KV.put(`files:${id}`, JSON.stringify(files));
+  return writeContentJson(env, "files:" + id, files);
 }
 
 async function getState(env, userId) {
@@ -570,20 +622,20 @@ function normalizeAccessCode(value) {
   return String(value || "").normalize("NFKC").trim().toLocaleLowerCase("ar").replace(/\s+/g, " ");
 }
 async function getContentCodes(env) {
-  const rows = await env.FILES_KV.get(CODES_KEY, "json");
+  const rows = await readContentJson(env, "codes", CODES_KEY, []);
   return Array.isArray(rows) ? rows.filter(x => String(x.id) !== "k360a8af") : [];
 }
 async function saveContentCodes(env, rows) {
-  return env.FILES_KV.put(CODES_KEY, JSON.stringify(rows));
+  return writeContentJson(env, "codes", rows);
 }
 
 const CODE_CONTENT_PREFIX = "content:bundle:";
 async function loadCodeBundle(env, id) {
   if (!id) return null;
-  return env.FILES_KV.get(`${CODE_CONTENT_PREFIX}${id}`, "json");
+  return readContentJson(env, "bundle:" + id, CODE_CONTENT_PREFIX + id, null);
 }
 async function saveCodeBundle(env, bundle) {
-  return env.FILES_KV.put(`${CODE_CONTENT_PREFIX}${bundle.id}`, JSON.stringify(bundle));
+  return writeContentJson(env, "bundle:" + bundle.id, bundle);
 }
 async function sendCodeBundle(env, screen, bundle, channelPostUrl = null) {
   if (!bundle || !Array.isArray(bundle.parts) || !bundle.parts.length) return { ok: false, description: "empty_code_bundle" };
