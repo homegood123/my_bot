@@ -1658,27 +1658,24 @@ async function exportCsv(env, chatId) {
     const files = await getFiles(env, c.id);
     for (const f of files) rows.push(["file", f.id || "legacy", f.title || "", c.title, f.status || "published", "", "", f.sends || 0, f.opens || 0, f.shares || 0, f.accessUses || 0, "", "", f.createdAt || ""]);
   }
-  let cursor, pages = 0;
-  do {
-    const page = await env.FILES_KV.list({ prefix: "user:", limit: 1000, ...(cursor ? { cursor } : {}) });
-    for (let i = 0; i < page.keys.length; i += 50) {
-      const records = await Promise.all(page.keys.slice(i, i + 50).map(k => env.FILES_KV.get(k.name, "json")));
-      for (const u of records) if (u) rows.push(["user", u.id, `${u.first_name || ""}${u.username ? ` @${u.username}` : ""}`, u.blocked ? "blocked" : "tracked", "", u.first_seen || "", u.last_seen || "", "", "", "", "", "", "", ""]);
-    }
-    cursor = page.list_complete ? undefined : page.cursor;
-    pages++;
-  } while (cursor && pages < 100);
-  cursor = undefined; pages = 0;
-  do {
-    const page = await env.FILES_KV.list({ prefix: CAMPAIGN_PREFIX, limit: 100, ...(cursor ? { cursor } : {}) });
-    for (const key of page.keys) {
-      const c = await env.FILES_KV.get(key.name, "json");
-      if (c) rows.push(["campaign", c.id, c.text || "media", c.target || "users", c.status || "", "", "", "", "", "", "", c.sent || 0, c.failed || 0, c.createdAt || ""]);
-    }
-    cursor = page.list_complete ? undefined : page.cursor;
-    pages++;
-  } while (cursor && pages < 20);
-  const csv = "\uFEFF" + rows.map(row => row.map(v => `"${String(v ?? "").replaceAll('"','""')}"`).join(",")).join("\r\n");
+  const d1Users = await d1All(env, "SELECT telegram_id AS id, first_name, username, blocked, first_seen, last_seen FROM users ORDER BY telegram_id LIMIT 50000");
+  if (d1Users) {
+    for (const u of d1Users) rows.push(["user", u.id, String(u.first_name || "") + (u.username ? " @" + u.username : ""), u.blocked ? "blocked" : "tracked", "", u.first_seen || "", u.last_seen || "", "", "", "", "", "", "", ""]);
+  } else {
+    let cursor, pages = 0;
+    do {
+      const page = await env.FILES_KV.list({ prefix: "user:", limit: 1000, ...(cursor ? { cursor } : {}) });
+      for (let i = 0; i < page.keys.length; i += 50) {
+        const records = await Promise.all(page.keys.slice(i, i + 50).map(k => env.FILES_KV.get(k.name, "json")));
+        for (const u of records) if (u) rows.push(["user", u.id, String(u.first_name || "") + (u.username ? " @" + u.username : ""), u.blocked ? "blocked" : "tracked", "", u.first_seen || "", u.last_seen || "", "", "", "", "", "", "", ""]);
+      }
+      cursor = page.list_complete ? undefined : page.cursor; pages++;
+    } while (cursor && pages < 100);
+  }
+  const campaigns = await listCampaigns(env, 1000);
+  for (const c of campaigns || []) rows.push(["campaign", c.id, c.text || "media", c.target || "users", c.status || "", "", "", "", "", "", "", c.sent || 0, c.failed || 0, c.createdAt || ""]);
+  const safeCsvCell = value => { let cell = String(value ?? ""); if (/^[=+@-]/.test(cell)) cell = "'" + cell; return "\"" + cell.replaceAll("\"", "\"\"") + "\""; };
+  const csv = String.fromCharCode(0xFEFF) + rows.map(row => row.map(safeCsvCell).join(",")).join(String.fromCharCode(13,10));
   const form = new FormData();
   form.append("chat_id", String(chatId));
   form.append("document", new Blob([csv], { type: "text/csv;charset=utf-8" }), "h4t3-report.csv");
