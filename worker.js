@@ -1639,7 +1639,9 @@ async function showCampaignPreview(env, screen, campaign, scheduled) {
   const type = campaign.type === "photo" ? "صورة" : campaign.type === "video" ? "فيديو" : "نص";
   const buttons = Array.isArray(campaign.buttons) && campaign.buttons.length
     ? campaign.buttons.map((b, i) => `${i + 1}. ${b.text} — ${b.url}`).join("\n") : "بدون أزرار";
-  await setState(env, screen.userId, { action: "campaign_confirm", campaign, scheduled, chatId: screen.chatId, messageId: screen.messageId });
+  const confirmationState = { action: "campaign_confirm", campaign, scheduled, chatId: screen.chatId, messageId: screen.messageId };
+  if (campaign.automationJobId) await setAutomationAdminState(env, screen.userId, confirmationState);
+  else await setState(env, screen.userId, confirmationState);
   if (campaign.type === "photo" && campaign.file_id) await tg(env, "sendPhoto", { chat_id: screen.chatId, photo: campaign.file_id, caption: `معاينة الإعلان\n${campaign.text || ""}`.slice(0, 900) });
   if (campaign.type === "video" && campaign.file_id) await tg(env, "sendVideo", { chat_id: screen.chatId, video: campaign.file_id, caption: `معاينة الإعلان\n${campaign.text || ""}`.slice(0, 900) });
   return render(env, screen, `👁️ معاينة الإعلان\nالنوع: ${type}\nالجمهور: ${target}\nالمحتوى: ${(campaign.text || "وسائط بدون وصف").slice(0, 1200)}\nالأزرار:\n${buttons}\n\n${scheduled ? "بعد التأكيد سيُطلب منك موعد النشر." : "بعد التأكيد سيبدأ الإرسال على دفعات."}`, { inline_keyboard: [
@@ -2267,7 +2269,8 @@ async function handleCallback(env, cb) {
   };
   // Acknowledge the tap before storage work so Telegram never leaves the button spinning.
   await answerCallback(env, cb.id);
-  const automationCallback = data.startsWith("content_") || data.startsWith("auto_msg_") || data === "auto_messages";
+  const automationCallback = data.startsWith("content_") || data.startsWith("auto_msg_") ||
+    data === "auto_messages" || data === "campaign_confirm" || data === "campaign_discard";
   if (!automationCallback) {
     await saveScreen(env, userId, screen);
     await trackUser(env, cb.from);
@@ -2615,23 +2618,28 @@ async function handleCallback(env, cb) {
     return render(env, screen, notice, { inline_keyboard: [[{ text: "إدارة الملفات", callback_data: `items:${state.categoryId}` }]] });
   }
   if (data === "campaign_discard") {
-    const state = await getState(env, userId);
+    const state = await getAutomationAdminState(env, userId) || await getState(env, userId);
     if (state?.campaign?.automationJobId) {
       await d1Run(env, "UPDATE automation_content_jobs SET status='draft',approved_by=NULL,approved_at=NULL,updated_at=? WHERE id=? AND status='approved'",
         Date.now(), String(state.campaign.automationJobId));
+      await clearAutomationAdminState(env, userId);
+      return showContentDraftList(env, screen);
     }
     await clearState(env, userId);
-    return state?.campaign?.automationJobId ? showContentDraftList(env, screen) : showCampaignMenu(env, screen);
+    return showCampaignMenu(env, screen);
   }
   if (data === "campaign_confirm") {
-    const state = await getState(env, userId);
+    const automationState = await getAutomationAdminState(env, userId);
+    const state = automationState || await getState(env, userId);
     if (!state || state.action !== "campaign_confirm") return render(env, screen, "انتهت المعاينة. ابدأ الإعلان من جديد.");
     if (state.scheduled) {
       await setState(env, userId, { action: "campaign_schedule_time", campaign: state.campaign, chatId: screen.chatId, messageId: screen.messageId });
+      if (state.campaign?.automationJobId) await clearAutomationAdminState(env, userId);
       return render(env, screen, "أرسل موعد النشر بتوقيت العراق بصيغة YYYY-MM-DD HH:MM:");
     }
     const campaign = await queueCampaign(env, state.campaign);
-    await clearState(env, userId);
+    if (state.campaign?.automationJobId) await clearAutomationAdminState(env, userId);
+    else await clearState(env, userId);
     await processCampaign(env, campaign);
     await recordAutomationCampaignPublication(env, campaign);
     return render(env, screen, `بدأ إرسال الإعلان فوراً. أُرسلت الدفعة الأولى؛ وسيكمل Cron بقية الإرسال.\nالحالة: ${campaign.status} — ناجح: ${campaign.sent || 0} — فشل: ${campaign.failed || 0}`, { inline_keyboard: [[{ text: "⬅️ الإعلانات", callback_data: "campaigns" }]] });
