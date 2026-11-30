@@ -42,3 +42,8 @@ test("calculates engagement rate and handles zero views", () => {
   assert.equal(calculateEngagementRate({ views: 1000, likes: 40, comments: 5, shares: 5 }), 5);
   assert.equal(calculateEngagementRate({ views: 0, likes: 40 }), 0);
 });
+
+test("rejected drafts are terminal and cannot enter the publishing pipeline", () => {
+  assert.equal(transitionJob({ status: "draft" }, "rejected").status, "rejected");
+  assert.throws(() => transitionJob({ status: "rejected" }, "queued"));
+});
