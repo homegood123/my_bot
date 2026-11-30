@@ -22,6 +22,10 @@ function fakeDb() {
             async all() {
               calls.push({ sql, values });
               return { results: [{ id: "draft-1", title: "Test" }] };
+            },
+            async first() {
+              calls.push({ sql, values });
+              return { id: "idea-existing" };
             }
           };
         }
@@ -39,7 +43,10 @@ test("saves ideas using dedupe keys and parameterized SQL", async () => {
     sourceName: "PUBG MOBILE",
     idempotencyKey: "https://www.pubgmobile.com/news/47"
   }], { idFactory: () => "idea-1", now: 100 });
-  assert.deepEqual(result, { inserted: 1, received: 1 });
+  assert.equal(result.inserted, 1);
+  assert.equal(result.received, 1);
+  assert.equal(result.ideas[0].id, "idea-1");
+  assert.equal(result.ideas[0].isNew, true);
   assert.match(db.calls[0].sql, /INSERT OR IGNORE/);
   assert.equal(db.calls[0].values[0], "idea-1");
 });
