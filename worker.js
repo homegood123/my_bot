@@ -1195,12 +1195,12 @@ async function collectOfficialContentIdeas(env, maxItems = 25) {
     const addCandidate = (rawUrl, nearbyText = "") => {
       if (!rawUrl || found.size >= maxItems) return;
       let url;
-      try { url = new URL(rawUrl.replace(/&amp;/g, "&").replace(/\\/g, ""), indexUrl).href; } catch { return; }
-      if (!isAllowedPubgSourceUrl(url) || !/news-detail\\.shtml/i.test(url) || !/content_id=/i.test(url)) return;
+      try { url = new URL(rawUrl.replace(/&amp;/g, "&"), indexUrl).href; } catch { return; }
+      if (!isAllowedPubgSourceUrl(url) || !/news-detail\.shtml/i.test(url) || !/content_id=/i.test(url)) return;
       const normalized = url.split("#")[0];
       if (!found.has(normalized)) found.set(normalized, { title: automationHtmlText(nearbyText).slice(0, 240), url: normalized });
     };
-    const anchors = html.match(/<a\\b[^>]*>[\\s\\S]*?<\\/a\\s*>/gi) || [];
+    const anchors = html.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
     for (const anchor of anchors) {
       const href = anchor.match(/(?:href|data-href|data-url)=["']([^"']+)["']/i)?.[1];
       if (!href) continue;
@@ -1209,9 +1209,9 @@ async function collectOfficialContentIdeas(env, maxItems = 25) {
       const context = contextIndex >= 0 ? html.slice(Math.max(0, contextIndex - 280), Math.min(html.length, contextIndex + anchor.length + 280)) : anchor;
       addCandidate(href, text.length >= 8 ? text : context);
     }
-    const rawLinks = html.match(/(?:https?:)?\\/\\/www\\.pubgmobile\\.com\\/[^"'\\s<>]*news-detail\\.shtml\\?[^"'\\s<>]*content_id=[a-z0-9]+[^"'\\s<>]*/gi) || [];
+    const rawLinks = html.match(/(?:https?:)?\/\/www\.pubgmobile\.com\/[^"'\s<>]*news-detail\.shtml\?[^"'\s<>]*content_id=[a-z0-9]+[^"'\s<>]*/gi) || [];
     for (const link of rawLinks) addCandidate(link.startsWith("//") ? "https:" + link : link, "");
-    const contentIds = html.match(/content_id\\s*[=:]\\s*["']?([a-f0-9]{20,64})/gi) || [];
+    const contentIds = html.match(/content_id\s*[=:]\s*["']?([a-f0-9]{20,64})/gi) || [];
     for (const match of contentIds) {
       const id = match.match(/([a-f0-9]{20,64})/i)?.[1];
       if (id) addCandidate("/en-US/news-detail.shtml?content_id=" + id, "");
@@ -1220,15 +1220,14 @@ async function collectOfficialContentIdeas(env, maxItems = 25) {
     if (found.size >= maxItems) break;
   }
   let inserted = 0;
-  let enriched = 0;
   for (const item of found.values()) {
     let title = item.title;
     try {
       const article = await fetch(item.url, { method: "GET", redirect: "follow", headers: { accept: "text/html" } });
       if (article.ok) {
         const articleHtml = await article.text();
-        const titleMatch = articleHtml.match(/<meta\\b[^>]*(?:property|name)=["']og:title["'][^>]*content=["']([^"']+)["'][^>]*>/i) ||
-          articleHtml.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i);
+        const titleMatch = articleHtml.match(/<meta\b[^>]*(?:property|name)=["']og:title["'][^>]*content=["']([^"']+)["'][^>]*>/i) ||
+          articleHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
         if (titleMatch?.[1]) title = automationHtmlText(titleMatch[1]).slice(0, 240);
       }
     } catch {}
@@ -1237,9 +1236,8 @@ async function collectOfficialContentIdeas(env, maxItems = 25) {
     const result = await env.DB.prepare("INSERT OR IGNORE INTO automation_ideas(id,source_name,source_url,discovered_at,topic,summary,factual_notes_json,rights_status,status,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?)")
       .bind(id, "PUBG MOBILE official", item.url, Date.now(), title, "", JSON.stringify([{ title, url: item.url }]), "unknown", "new", item.url.toLowerCase()).run();
     inserted += Number(result?.meta?.changes || 0);
-    enriched++;
   }
-  return { discovered: found.size, inserted, diagnostics, enriched };
+  return { discovered: found.size, inserted, diagnostics };
 }
 
 function parseAutomationJson(value) {
