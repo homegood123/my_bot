@@ -68,9 +68,15 @@ The Worker uses the Cloudflare Workers AI binding named `AI` and defaults to mod
 `@cf/qwen/qwen3.8-27b`. Set `AI_MODEL` to override the model. No AI key is embedded in source.
 
 The currently deployed Worker settings were inspected read-only: the production script has D1
-and KV bindings but no `AI` binding. Therefore actual generation will remain unavailable until
-the binding is configured as a separately approved deployment change. The code reports this
-rather than silently falling back to an unrelated provider.
+and KV bindings but no `AI` binding. Therefore actual generation remains unavailable until the
+binding is configured as a separately approved deployment change. The code reports this rather
+than silently falling back to an unrelated provider.
+
+The runtime readiness check is read-only. It does not create automation tables or alter the
+legacy `campaigns` table. `automation/schema.sql` must be applied to a disposable/staging D1
+instance first, then reviewed and explicitly migrated to production only after backup and approval.
+AI campaign metadata is held in a separate `automation_campaign_metadata` table so retries do not
+require new columns in the legacy campaign table.
 
 ## Scheduling
 
@@ -85,7 +91,7 @@ The latest successful branch CI run checked:
 
 - `node --check worker.js`
 - `node --test automation/*.test.mjs` — 24 tests passed
-- `automation/schema.sql` in an in-memory SQLite database — all 9 tables were created
+- `automation/schema.sql` in an in-memory SQLite database — all 10 tables were created
 
 This validates JavaScript syntax, unit-level behavior, and SQLite schema syntax. It does not
 prove compatibility with the live D1 database, a real Workers AI inference request, Telegram
