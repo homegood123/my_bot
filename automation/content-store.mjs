@@ -124,3 +124,47 @@ export async function reviewDraft(db, input) {
   }
   throw new TypeError("Decision must be approve or reject");
 }
+
+export async function runEditorialCycle(db, options = {}) {
+  requireDb(db);
+  if (typeof options.generateText !== "function") {
+    throw new TypeError("A text-generation provider is required to create drafts");
+  }
+  const collected = await collectAndSaveIdeas(db, options);
+  const maxDrafts = Math.max(1, Math.min(20, Number(options.maxDrafts || 5)));
+  const pendingResult = await db.prepare(`SELECT i.id,i.source_name,i.source_url,i.topic,i.summary
+    FROM automation_ideas i
+    LEFT JOIN automation_content_jobs j ON j.idea_id=i.id
+    WHERE i.status='new' AND j.id IS NULL
+    ORDER BY i.discovered_at DESC LIMIT ?`).bind(maxDrafts).all();
+  const draftJobs = [];
+  const errors = [...(collected.errors || [])];
+  for (const row of pendingResult?.results || []) {
+    const idea = {
+      id: row.id,
+      sourceName: row.source_name,
+      url: row.source_url,
+      title: row.topic,
+      summary: row.summary
+    };
+    try {
+      const job = await generateAndSaveDraft(db, idea, options.generateText, {
+        brandName: options.brandName,
+        idFactory: options.idFactory,
+        now: options.now
+      });
+      await db.prepare("UPDATE automation_ideas SET status='selected' WHERE id=? AND status='new'")
+        .bind(row.id).run();
+      draftJobs.push({ ...job, ideaId: row.id });
+    } catch (error) {
+      errors.push({ source: row.source_name || row.id, error: String(error?.message || error).slice(0, 300) });
+    }
+  }
+  return {
+    discovered: collected.received,
+    inserted: collected.inserted,
+    draftsCreated: draftJobs.length,
+    draftJobs,
+    errors
+  };
+}
