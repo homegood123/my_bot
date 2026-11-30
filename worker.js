@@ -3884,6 +3884,7 @@ export default {
           const campaign = campaignFromD1(row);
           if (campaign && ['scheduled','queued','sending'].includes(campaign.status)) {
             await processCampaign(env, campaign);
+            await recordAutomationCampaignPublication(env, campaign);
             break;
           }
         }
