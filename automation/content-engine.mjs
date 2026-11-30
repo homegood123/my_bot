@@ -8,7 +8,7 @@ export const DEFAULT_SOURCES = Object.freeze([
 
 function cleanText(value) {
   return decodeEntities(String(value || "")
-    .replace(/<!\\[CDATA\\[|\\]\\]>/g, " ")
+    .replace(/<!\[CDATA\[|\]\]>/g, " ")
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]+>/g, " "))
@@ -59,7 +59,7 @@ function readTag(block, tagNames) {
 
 function readFeedLink(block, isAtom, baseUrl, allowedHosts) {
   if (isAtom) {
-    const match = block.match(/<link\\b[^>]*href=["']([^"']+)["'][^>]*>/i);
+    const match = block.match(/<link\b[^>]*href=["']([^"']+)["'][^>]*>/i);
     return match ? absoluteAllowedUrl(decodeEntities(match[1]), baseUrl, allowedHosts) : null;
   }
   const raw = readTag(block, ["link"]);
@@ -70,7 +70,7 @@ export function parseFeedEntries(xml, feedUrl, options = {}) {
   const allowedHosts = options.allowedHosts || DEFAULT_ALLOWED_HOSTS;
   if (!isAllowedSourceUrl(feedUrl, allowedHosts)) throw new TypeError("Feed URL is not on the source allowlist");
   const maxItems = Math.max(1, Math.min(100, Number(options.maxItems || 30)));
-  const isAtom = /<feed\\b/i.test(xml);
+  const isAtom = /<feed\b/i.test(xml);
   const tag = isAtom ? "entry" : "item";
   const blocks = String(xml).match(new RegExp("<" + tag + "\\b[^>]*>[\\s\\S]*?<\\/" + tag + "\\s*>", "gi")) || [];
   const entries = [];
@@ -91,7 +91,7 @@ export function parseOfficialAnnouncementLinks(html, pageUrl, options = {}) {
   if (!isAllowedSourceUrl(pageUrl, allowedHosts)) throw new TypeError("Index URL is not on the source allowlist");
   const maxItems = Math.max(1, Math.min(100, Number(options.maxItems || 30)));
   const found = new Map();
-  const anchors = String(html).match(/<a\\b[^>]*>[\\s\\S]*?<\\/a\\s*>/gi) || [];
+  const anchors = String(html).match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
   for (const anchor of anchors) {
     const href = anchor.match(/href=["']([^"']+)["']/i)?.[1];
     const url = href ? absoluteAllowedUrl(decodeEntities(href), pageUrl, allowedHosts) : null;
