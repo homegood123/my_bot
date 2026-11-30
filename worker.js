@@ -101,7 +101,7 @@ async function getCampaignRecipientStatus(env, campaignId, userId) {
 async function syncCampaignD1(env, c) {
   if (!d1Available(env) || !c?.id) return;
   const now = Date.now();
-  await d1Run(env, `INSERT INTO campaigns(
+  return await d1Run(env, `INSERT INTO campaigns(
     id,type,target,status,text,file_id,buttons_json,run_at,created_at,updated_at,sent,failed,
     channel_sent,channel_failed,channel_done,users_done,cursor,pending_keys_json,pending_index,
     pending_list_complete,cancel_requested,retry_after_at,last_error,completed,retry_mode,failed_total,channel_failed_total
@@ -1411,6 +1411,8 @@ async function processRecurringMessageSchedules(env, now = Date.now()) {
 async function showAdmin(env, screen) {
   return render(env, screen, "⚙️ لوحة الإدارة", {
     inline_keyboard: [
+      [{ text: "🧠 مركز المحتوى", callback_data: "content_center" }],
+      [{ text: "🗓️ الرسائل الترويجية الدورية", callback_data: "auto_messages" }],
       [{ text: "📂 إدارة الأقسام", callback_data: "acats" }],
       [{ text: "🔗 إدارة الأزرار المباشرة", callback_data: "qlinks" }],
       [{ text: "⌨️ إدارة القائمة السفلية", callback_data: "reply_admin" }],
@@ -1571,6 +1573,9 @@ async function countUsers(env) {
 }
 
 const ADMIN_PREFIXES = [
+  "content_center", "content_collect", "content_generate", "content_drafts", "content_draft:", "content_use:", "content_reject:",
+  "auto_messages", "auto_msg_add", "auto_msg_lang:", "auto_msg_view:", "auto_msg_toggle:", "auto_msg_edit_ar:", "auto_msg_edit_en:",
+  "auto_msg_edit_times:", "auto_msg_share:", "auto_msg_history:", "auto_msg_deleteask:", "auto_msg_delete:",
   "adm", "acats", "addcat", "awelcome", "astats", "qadd", "qlinks", "qedit:", "qrename:", "qmove:", "qdelask:", "qdel:", "qtype:", "acat:",
   "ren:", "delask:", "delcat:", "movecat:", "items:",
   "additem:", "addfile:", "itemtype:", "edititem:",
@@ -1918,8 +1923,11 @@ async function startCampaign(env, screen, scheduled) {
 }
 async function saveCampaign(env, campaign) {
   campaign.updatedAt = Date.now();
-  await env.FILES_KV.put(`${CAMPAIGN_PREFIX}${campaign.id}`, JSON.stringify(campaign));
-  if (d1Available(env) && await ensureCampaignRetrySchema(env)) await syncCampaignD1(env, campaign);
+  if (d1Available(env) && await ensureCampaignRetrySchema(env)) {
+    const saved = await syncCampaignD1(env, campaign);
+    if (saved) return saved;
+  }
+  return env.FILES_KV.put(`${CAMPAIGN_PREFIX}${campaign.id}`, JSON.stringify(campaign));
 }
 function campaignFromD1(row) {
   if (!row) return null;
@@ -2246,10 +2254,13 @@ async function handleCallback(env, cb) {
     chatId: message.chat.id,
     messageId: message.message_id
   };
-  // Acknowledge the tap before any KV work so Telegram never leaves the button spinning.
+  // Acknowledge the tap before storage work so Telegram never leaves the button spinning.
   await answerCallback(env, cb.id);
-  await saveScreen(env, userId, screen);
-  await trackUser(env, cb.from);
+  const automationCallback = data.startsWith("content_") || data.startsWith("auto_msg_") || data === "auto_messages";
+  if (!automationCallback) {
+    await saveScreen(env, userId, screen);
+    await trackUser(env, cb.from);
+  }
 
   if (isAdminCallback(data) && !isAdmin(env, userId)) {
     return answerCallback(env, cb.id, "هذا الزر خاص بالإدارة.");
@@ -2406,6 +2417,100 @@ async function handleCallback(env, cb) {
     const result = await exportCsv(env, screen.chatId);
     return render(env, screen, result?.ok ? "تم إرسال ملف CSV." : "تعذر إرسال ملف CSV. راجع سجلات Worker.", { inline_keyboard: [[{ text: "⬅️ لوحة الإدارة", callback_data: "adm" }]] });
   }
+
+  if (data === "content_center") return showContentCenter(env, screen);
+  if (data === "content_collect") {
+    try {
+      const result = await collectOfficialContentIdeas(env);
+      return render(env, screen, "اكتمل فحص موقع PUBG MOBILE الرسمي.\nالروابط التي عُثر عليها: " + result.discovered + "\nالأفكار الجديدة التي أضيفت: " + result.inserted, { inline_keyboard: [[{ text: "توليد المسودات", callback_data: "content_generate" }], [{ text: "مركز المحتوى", callback_data: "content_center" }]] });
+    } catch (error) {
+      await monitorLog(env, "medium", "content", "content_collection_failed", error?.message || String(error));
+      return render(env, screen, "تعذر جمع الأخبار حالياً: " + String(error?.message || error).slice(0, 250), { inline_keyboard: [[{ text: "إعادة المحاولة", callback_data: "content_collect" }], [{ text: "مركز المحتوى", callback_data: "content_center" }]] });
+    }
+  }
+  if (data === "content_generate") {
+    try {
+      const result = await generatePendingContentDrafts(env, 3);
+      return render(env, screen, "اكتمل توليد المسودات.\nالأفكار التي فُحصت: " + result.found + "\nالمسودات الجديدة: " + result.created + (result.errors.length ? "\nأخطاء: " + result.errors.slice(0, 3).join("\n") : ""), { inline_keyboard: [[{ text: "مراجعة المسودات", callback_data: "content_drafts" }], [{ text: "مركز المحتوى", callback_data: "content_center" }]] });
+    } catch (error) {
+      return render(env, screen, "تعذر توليد المسودات: " + String(error?.message || error).slice(0, 280) + "\n\nتحقق من ربط Workers AI باسم AI، ومن وجود أفكار جديدة في D1.", { inline_keyboard: [[{ text: "مركز المحتوى", callback_data: "content_center" }]] });
+    }
+  }
+  if (data === "content_drafts") return showContentDraftList(env, screen);
+  if (data.startsWith("content_draft:")) return showContentDraft(env, screen, data.slice("content_draft:".length));
+  if (data.startsWith("content_use:")) {
+    const [, id, language] = data.split(":");
+    if (!["ar", "en"].includes(language)) return render(env, screen, "لغة المنشور غير صالحة.");
+    return beginApprovedContentCampaign(env, screen, id, language);
+  }
+  if (data.startsWith("content_reject:")) {
+    const id = data.slice("content_reject:".length);
+    const result = await d1Run(env, "UPDATE automation_content_jobs SET status='rejected',rejected_by=?,rejected_at=?,rejection_reason=?,updated_at=? WHERE id=? AND status='draft' AND approval_required=1",
+      String(userId), Date.now(), "Rejected by admin", Date.now(), id);
+    if (!result || Number(result.meta?.changes || 0) < 1) return render(env, screen, "المسودة غير موجودة أو تمت مراجعتها مسبقاً.");
+    return showContentDraftList(env, screen);
+  }
+
+  if (data === "auto_messages") return showRecurringMessages(env, screen);
+  if (data === "auto_msg_add") return beginRecurringMessage(env, screen);
+  if (data.startsWith("auto_msg_lang:")) {
+    const language = data.slice("auto_msg_lang:".length);
+    const state = await getAutomationAdminState(env, userId);
+    if (!state || state.action !== "auto_msg_language" || !["ar", "en", "both"].includes(language)) return render(env, screen, "انتهت عملية إضافة الرسالة. ابدأ من جديد.");
+    if (language === "en") {
+      return askRecurringTimes(env, screen, { ...state, body_en: state.body_ar, body_ar: null, language_mode: "en" });
+    }
+    if (language === "ar") return askRecurringTimes(env, screen, { ...state, body_en: null, language_mode: "ar" });
+    await setAutomationAdminState(env, userId, { ...state, language_mode: "both", action: "auto_msg_body_en" });
+    return render(env, screen, "أرسل النسخة الإنكليزية للرسالة:");
+  }
+  if (data.startsWith("auto_msg_view:")) return showRecurringMessage(env, screen, data.slice("auto_msg_view:".length));
+  if (data.startsWith("auto_msg_toggle:")) {
+    const id = data.slice("auto_msg_toggle:".length);
+    const row = await d1First(env, "SELECT active,send_times_json FROM automation_recurring_messages WHERE id=?", id);
+    if (!row) return render(env, screen, "الرسالة غير موجودة.");
+    const nextActive = row.active ? 0 : 1;
+    let nextAt = null;
+    if (nextActive) {
+      let times = [];
+      try { times = parseRecurringTimes(JSON.parse(row.send_times_json || "[]")) || []; } catch {}
+      if (!times.length) return render(env, screen, "أوقات الإرسال غير صالحة. عدّل الجدول أولاً.");
+      nextAt = nextRecurringTimestamp(times, Date.now());
+    }
+    await d1Run(env, "UPDATE automation_recurring_messages SET active=?,next_run_at=COALESCE(?,next_run_at),last_error=NULL,updated_at=? WHERE id=?", nextActive, nextAt, Date.now(), id);
+    return showRecurringMessage(env, screen, id);
+  }
+  if (data.startsWith("auto_msg_edit_ar:") || data.startsWith("auto_msg_edit_en:") || data.startsWith("auto_msg_edit_times:")) {
+    const [action, id] = data.split(":");
+    const row = await d1First(env, "SELECT id,body_ar,body_en FROM automation_recurring_messages WHERE id=?", id);
+    if (!row) return render(env, screen, "الرسالة غير موجودة.");
+    const map = {
+      auto_msg_edit_ar: ["auto_msg_edit_ar", "أرسل النص العربي الجديد:"],
+      auto_msg_edit_en: ["auto_msg_edit_en", "أرسل النص الإنكليزي الجديد:"],
+      auto_msg_edit_times: ["auto_msg_edit_times", "أرسل أوقات الإرسال الجديدة مفصولة بفواصل، مثل 09:00, 15:00, 21:00:"]
+    };
+    await setAutomationAdminState(env, userId, { action: map[action][0], scheduleId: id });
+    return render(env, screen, map[action][1]);
+  }
+  if (data.startsWith("auto_msg_share:")) {
+    const id = data.slice("auto_msg_share:".length);
+    await d1Run(env, "UPDATE automation_recurring_messages SET share_enabled=1-share_enabled,updated_at=? WHERE id=?", Date.now(), id);
+    return showRecurringMessage(env, screen, id);
+  }
+  if (data.startsWith("auto_msg_history:")) return showRecurringMessageHistory(env, screen, data.slice("auto_msg_history:".length));
+  if (data.startsWith("auto_msg_deleteask:")) {
+    const id = data.slice("auto_msg_deleteask:".length);
+    return render(env, screen, "تأكيد حذف الرسالة الدورية؟ هذا يحذف جدولها وسجل إرسالها فقط.", { inline_keyboard: [
+      [{ text: "نعم، احذف", callback_data: "auto_msg_delete:" + id }],
+      [{ text: "إلغاء", callback_data: "auto_msg_view:" + id }]
+    ] });
+  }
+  if (data.startsWith("auto_msg_delete:")) {
+    const id = data.slice("auto_msg_delete:".length);
+    await d1Run(env, "DELETE FROM automation_recurring_messages WHERE id=?", id);
+    return showRecurringMessages(env, screen);
+  }
+
   if (data === "campaigns") return showCampaignMenu(env, screen);
   if (data === "campaign_new") return startCampaign(env, screen, false);
   if (data === "campaign_schedule") return startCampaign(env, screen, true);
@@ -3524,9 +3629,15 @@ async function handleMessage(env, message) {
   const userId = message.from.id;
   const chatId = message.chat.id;
   const text = (message.text || "").trim();
+  const automationAdminState = isAdmin(env, userId) && !text.startsWith("/start")
+    ? await getAutomationAdminState(env, userId) : null;
 
-  // Tracking is best-effort and must not sit in front of /start.
-  if (!text.startsWith("/start")) await trackUser(env, message.from);
+  // Automation sessions live in D1, so their admin messages do not add KV writes.
+  if (!text.startsWith("/start") && !automationAdminState) await trackUser(env, message.from);
+  if (text === "/cancel" && automationAdminState) {
+    await clearAutomationAdminState(env, userId);
+    return showContentCenter(env, { userId, chatId, messageId: null });
+  }
 
   if (text === "/id") return send(env, chatId, `Telegram ID: ${userId}`);
 
@@ -3578,6 +3689,8 @@ async function handleMessage(env, message) {
     await showOneTimeReplyKeyboard(env, chatId, userId);
     return;
   }
+
+  if (automationAdminState && isAdmin(env, userId)) return handleAutomationAdminMessage(env, message, automationAdminState);
 
   if (text.startsWith("/add ")) {
     if (!isAdmin(env, userId)) return send(env, chatId, "هذا الأمر للإدارة فقط.");
@@ -3731,6 +3844,11 @@ export default {
         }
       } catch (error) { console.error("Campaign scheduler failed:", error?.message || error); await notifyIfKvQuota(env,error,"campaign_scheduler"); }
       finally { await releaseD1Lock(env, "campaign_scheduler", lockOwner); }
+    }
+    try { await processRecurringMessageSchedules(env, now); }
+    catch (error) {
+      console.error("Recurring message scheduler invocation failed:", error?.message || error);
+      await monitorLog(env, "medium", "publishing", "recurring_scheduler_invocation_failed", error?.message || String(error));
     }
   },
   async fetch(request, env) {
