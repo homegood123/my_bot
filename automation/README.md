@@ -15,9 +15,14 @@ than implement a second campaign scheduler.
 - `pipeline.mjs`: campaign attribution helpers, job state transitions, and publish guards.
 - `content-engine.mjs`: allowlisted source collection, RSS/Atom parsing, official announcement
   link extraction, bilingual draft prompting, output validation, and human approval/rejection.
+- `content-store.mjs`: D1 persistence, duplicate suppression, collection-to-draft orchestration,
+  review-queue listing, and approve/reject updates. It can retry ideas that have no draft yet.
 - `schema.sql`: staging-only D1 tables for ideas, source polling state, bilingual drafts,
   publications, attribution, and daily metrics.
 - `*.test.mjs`: dependency-free Node.js tests.
+
+The isolated CI currently passes 24 Node.js tests and validates all six tables in an in-memory
+SQLite database. This does not validate a real Cloudflare D1 instance.
 
 Run tests:
 
