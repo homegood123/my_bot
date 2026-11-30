@@ -1,5 +1,6 @@
 const JOB_TRANSITIONS = Object.freeze({
-  draft: new Set(["approved", "cancelled"]),
+  draft: new Set(["approved", "rejected", "cancelled"]),
+  rejected: new Set(),
   approved: new Set(["queued", "cancelled"]),
   queued: new Set(["producing", "cancelled"]),
   producing: new Set(["ready", "failed", "cancelled"]),
