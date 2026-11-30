@@ -13,14 +13,17 @@ export async function saveIdeas(db, ideas, options = {}) {
   const idFactory = options.idFactory || (() => crypto.randomUUID());
   const now = Number(options.now || Date.now());
   let inserted = 0;
+  const savedIdeas = [];
   for (const idea of ideas || []) {
     const published = Date.parse(idea.publishedAt || "");
+    const dedupeKey = String(idea.idempotencyKey || idea.url || idea.title).slice(0, 1000);
+    const candidateId = idFactory();
     const result = await db.prepare(`INSERT OR IGNORE INTO automation_ideas
       (id,source_name,source_url,source_published_at,discovered_at,topic,summary,
        factual_notes_json,rights_status,status,dedupe_key)
       VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
       .bind(
-        idFactory(),
+        candidateId,
         String(idea.sourceName || "unknown").slice(0, 160),
         idea.url || null,
         Number.isFinite(published) ? published : null,
@@ -30,11 +33,15 @@ export async function saveIdeas(db, ideas, options = {}) {
         JSON.stringify([{ title: idea.title, summary: idea.summary || "", url: idea.url }]),
         "unknown",
         "new",
-        String(idea.idempotencyKey || idea.url || idea.title).slice(0, 1000)
+        dedupeKey
       ).run();
-    inserted += resultChanges(result);
+    const isNew = resultChanges(result) > 0;
+    inserted += Number(isNew);
+    const existing = isNew ? null : await db.prepare("SELECT id FROM automation_ideas WHERE dedupe_key=?").bind(dedupeKey).first();
+    const id = isNew ? candidateId : existing?.id;
+    if (id) savedIdeas.push({ ...idea, id, isNew });
   }
-  return { inserted, received: (ideas || []).length };
+  return { inserted, received: (ideas || []).length, ideas: savedIdeas };
 }
 
 export async function collectAndSaveIdeas(db, options) {
