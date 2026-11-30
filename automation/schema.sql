@@ -17,19 +17,39 @@ CREATE TABLE IF NOT EXISTS automation_ideas (
   dedupe_key TEXT NOT NULL UNIQUE
 );
 
+CREATE INDEX IF NOT EXISTS idx_automation_ideas_status_date
+  ON automation_ideas(status, discovered_at DESC);
+
+CREATE TABLE IF NOT EXISTS automation_source_checks (
+  source_url TEXT PRIMARY KEY,
+  etag TEXT,
+  last_modified TEXT,
+  last_checked_at INTEGER,
+  last_success_at INTEGER,
+  last_error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS automation_content_jobs (
   id TEXT PRIMARY KEY,
   idea_id TEXT REFERENCES automation_ideas(id),
   title TEXT NOT NULL,
   script_text TEXT NOT NULL,
-  language TEXT NOT NULL DEFAULT 'ar',
+  language TEXT NOT NULL DEFAULT 'ar+en',
   dialect TEXT NOT NULL DEFAULT 'iraqi',
   format TEXT NOT NULL DEFAULT 'short_vertical',
+  bilingual_content_json TEXT NOT NULL DEFAULT '{}',
+  editor_note TEXT,
+  source_name TEXT,
+  source_url TEXT,
+  style_profile TEXT NOT NULL DEFAULT 'iraqi_gaming_natural',
   status TEXT NOT NULL DEFAULT 'draft'
-    CHECK (status IN ('draft','approved','queued','producing','ready','scheduled','published','failed','cancelled')),
+    CHECK (status IN ('draft','approved','rejected','queued','producing','ready','scheduled','published','failed','cancelled')),
   approval_required INTEGER NOT NULL DEFAULT 1 CHECK (approval_required IN (0,1)),
   approved_by TEXT,
   approved_at INTEGER,
+  rejected_by TEXT,
+  rejected_at INTEGER,
+  rejection_reason TEXT,
   media_object_key TEXT,
   thumbnail_object_key TEXT,
   captions_object_key TEXT,
