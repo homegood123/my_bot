@@ -1274,6 +1274,35 @@ async function generatePendingContentDrafts(env, limit = 3) {
   return { found: (ideas || []).length, created, errors };
 }
 
+const H4_AUTOMATION_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+async function runScheduledContentDiscovery(env, now = Date.now()) {
+  if (!(await ensureAutomationAppSchema(env))) return;
+  const sourceUrl = H4_AUTOMATION_INDEX_URL;
+  const previous = await d1First(env, "SELECT last_success_at FROM automation_source_checks WHERE source_url=?", sourceUrl);
+  if (Number(previous?.last_success_at || 0) > 0 && now - Number(previous.last_success_at) < H4_AUTOMATION_REFRESH_INTERVAL_MS) return;
+  try {
+    const result = await collectOfficialContentIdeas(env, 30);
+    await d1Run(env, `INSERT INTO automation_source_checks(source_url,last_checked_at,last_success_at,last_error)
+      VALUES(?,?,?,NULL)
+      ON CONFLICT(source_url) DO UPDATE SET last_checked_at=excluded.last_checked_at,
+        last_success_at=excluded.last_success_at,last_error=NULL`, sourceUrl, now, now);
+    let generated = null;
+    if (String(env.AUTO_DRAFT_ENABLED || "").toLowerCase() === "true" && env?.AI?.run) {
+      generated = await generatePendingContentDrafts(env, 2);
+    }
+    await monitorLog(env, "low", "content", "scheduled_content_discovery",
+      "فحص دوري لمصدر PUBG MOBILE الرسمي",
+      { discovered: result.discovered, inserted: result.inserted, draftsCreated: generated?.created || 0 });
+  } catch (error) {
+    await d1Run(env, `INSERT INTO automation_source_checks(source_url,last_checked_at,last_error)
+      VALUES(?,?,?)
+      ON CONFLICT(source_url) DO UPDATE SET last_checked_at=excluded.last_checked_at,last_error=excluded.last_error`,
+      sourceUrl, now, String(error?.message || error).slice(0, 400));
+    await monitorLog(env, "medium", "content", "scheduled_content_discovery_failed", error?.message || String(error));
+  }
+}
+
 async function showContentDraftList(env, screen) {
   if (!(await ensureAutomationAppSchema(env))) return showContentCenter(env, screen);
   const rows = await d1All(env, "SELECT id,title,source_name,created_at FROM automation_content_jobs WHERE status='draft' AND approval_required=1 ORDER BY created_at DESC LIMIT 20");
@@ -3911,6 +3940,11 @@ export default {
     catch (error) {
       console.error("Recurring message scheduler invocation failed:", error?.message || error);
       await monitorLog(env, "medium", "publishing", "recurring_scheduler_invocation_failed", error?.message || String(error));
+    }
+    try { await runScheduledContentDiscovery(env, now); }
+    catch (error) {
+      console.error("Scheduled content discovery invocation failed:", error?.message || error);
+      await monitorLog(env, "medium", "content", "content_discovery_invocation_failed", error?.message || String(error));
     }
   },
   async fetch(request, env) {
