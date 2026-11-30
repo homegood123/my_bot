@@ -1195,8 +1195,10 @@ async function collectOfficialContentIdeas(env, maxItems = 25) {
     const addCandidate = (rawUrl, nearbyText = "") => {
       if (!rawUrl || found.size >= maxItems) return;
       let url;
-      try { url = new URL(rawUrl.replace(/&amp;/g, "&"), indexUrl).href; } catch { return; }
-      if (!isAllowedPubgSourceUrl(url) || !/news-detail\.shtml/i.test(url) || !/content_id=/i.test(url)) return;
+      try { url = new URL(String(rawUrl).replace(/&amp;/g, "&").replace(/\\u0026/g, "&"), indexUrl).href; } catch { return; }
+      if (!isAllowedPubgSourceUrl(url) || !/news-detail\.shtml/i.test(url)) return;
+      const parsed = new URL(url);
+      if (!parsed.searchParams.has("content_id") && !parsed.searchParams.has("id")) return;
       const normalized = url.split("#")[0];
       if (!found.has(normalized)) found.set(normalized, { title: automationHtmlText(nearbyText).slice(0, 240), url: normalized });
     };
@@ -1205,15 +1207,15 @@ async function collectOfficialContentIdeas(env, maxItems = 25) {
       const href = anchor.match(/(?:href|data-href|data-url)=["']([^"']+)["']/i)?.[1];
       if (!href) continue;
       const text = automationHtmlText(anchor);
-      const contextIndex = html.indexOf(anchor);
-      const context = contextIndex >= 0 ? html.slice(Math.max(0, contextIndex - 280), Math.min(html.length, contextIndex + anchor.length + 280)) : anchor;
-      addCandidate(href, text.length >= 8 ? text : context);
+      addCandidate(href, text.length >= 8 ? text : anchor);
     }
-    const rawLinks = html.match(/(?:https?:)?\/\/www\.pubgmobile\.com\/[^"'\s<>]*news-detail\.shtml\?[^"'\s<>]*content_id=[a-z0-9]+[^"'\s<>]*/gi) || [];
+    const rawLinks = html.match(/(?:https?:)?\/\/(?:www\.)?pubgmobile\.com\/[^"'\s<>]*news-detail\.shtml[^"'\s<>]*/gi) || [];
     for (const link of rawLinks) addCandidate(link.startsWith("//") ? "https:" + link : link, "");
-    const contentIds = html.match(/content_id\s*[=:]\s*["']?([a-f0-9]{20,64})/gi) || [];
-    for (const match of contentIds) {
-      const id = match.match(/([a-f0-9]{20,64})/i)?.[1];
+    const relativeLinks = html.match(/["']([^"']*news-detail\.shtml\?[^"']+)["']/gi) || [];
+    for (const entry of relativeLinks) addCandidate(entry.slice(1, -1), "");
+    const ids = html.match(/(?:content_id|contentId)\s*[=:]\s*["']?([a-z0-9_-]{8,80})/gi) || [];
+    for (const entry of ids) {
+      const id = entry.match(/([a-z0-9_-]{8,80})/i)?.[1];
       if (id) addCandidate("/en-US/news-detail.shtml?content_id=" + id, "");
     }
     diagnostics.push({ url: indexUrl, status: response.status, bytes: html.length, anchors: anchors.length, candidates: found.size - before });
@@ -1222,19 +1224,21 @@ async function collectOfficialContentIdeas(env, maxItems = 25) {
   let inserted = 0;
   for (const item of found.values()) {
     let title = item.title;
+    let summary = "";
     try {
-      const article = await fetch(item.url, { method: "GET", redirect: "follow", headers: { accept: "text/html" } });
+      const article = await fetch(item.url, { method: "GET", redirect: "follow", headers: { accept: "text/html,application/xhtml+xml" } });
       if (article.ok) {
         const articleHtml = await article.text();
         const titleMatch = articleHtml.match(/<meta\b[^>]*(?:property|name)=["']og:title["'][^>]*content=["']([^"']+)["'][^>]*>/i) ||
           articleHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
         if (titleMatch?.[1]) title = automationHtmlText(titleMatch[1]).slice(0, 240);
+        summary = automationMetaDescription(articleHtml);
       }
     } catch {}
     if (!title || title.length < 8) title = "PUBG MOBILE official announcement";
     const id = makeId("idea");
     const result = await env.DB.prepare("INSERT OR IGNORE INTO automation_ideas(id,source_name,source_url,discovered_at,topic,summary,factual_notes_json,rights_status,status,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?)")
-      .bind(id, "PUBG MOBILE official", item.url, Date.now(), title, "", JSON.stringify([{ title, url: item.url }]), "unknown", "new", item.url.toLowerCase()).run();
+      .bind(id, "PUBG MOBILE official", item.url, Date.now(), title, summary, JSON.stringify([{ title, url: item.url }]), "unknown", "new", item.url.toLowerCase()).run();
     inserted += Number(result?.meta?.changes || 0);
   }
   return { discovered: found.size, inserted, diagnostics };
@@ -1255,7 +1259,7 @@ async function makeBilingualContentDraft(env, idea) {
   let sourceSummary = String(idea.summary || "");
   let articleText = "";
   if (idea.source_url && isAllowedPubgSourceUrl(idea.source_url)) {
-    const response = await fetch(idea.source_url, { method: "GET", redirect: "manual", headers: { accept: "text/html" } });
+    const response = await fetch(idea.source_url, { method: "GET", redirect: "follow", headers: { accept: "text/html,application/xhtml+xml" } });
     if (response.ok) {
       const html = await response.text();
       sourceSummary = automationMetaDescription(html) || sourceSummary;
@@ -2544,7 +2548,19 @@ async function handleCallback(env, cb) {
   if (data === "content_collect") {
     try {
       const result = await collectOfficialContentIdeas(env);
-      return render(env, screen, "اكتمل فحص موقع PUBG MOBILE الرسمي.\nالروابط التي عُثر عليها: " + result.discovered + "\nالأفكار الجديدة التي أضيفت: " + result.inserted, { inline_keyboard: [[{ text: "توليد المسودات", callback_data: "content_generate" }], [{ text: "مركز المحتوى", callback_data: "content_center" }]] });
+      const generated = result.inserted > 0 ? await generatePendingContentDrafts(env, 3) : { found: 0, created: 0, errors: [] };
+      const diagnostic = (result.diagnostics || []).map(item =>
+        String(item.status || "ERR") + " | " + String(item.url || "").replace("https://www.pubgmobile.com", "") +
+        " | bytes " + Number(item.bytes || 0) + " | anchors " + Number(item.anchors || 0) +
+        " | links " + Number(item.candidates || 0) + (item.error ? " | " + item.error : "")
+      ).join("\n");
+      return render(env, screen,
+        "فحص مصدر PUBG MOBILE\nالروابط المستخرجة: " + result.discovered +
+        "\nالأفكار الجديدة: " + result.inserted +
+        "\nالمسودات المولدة: " + generated.created +
+        (generated.errors.length ? "\nأخطاء التوليد: " + generated.errors.slice(0, 2).join(" | ") : "") +
+        "\n\nتشخيص الجمع:\n" + (diagnostic || "لم يرجع المصدر أي تفاصيل"),
+        { inline_keyboard: [[{ text: "توليد المسودات", callback_data: "content_generate" }], [{ text: "مركز المحتوى", callback_data: "content_center" }]] });
     } catch (error) {
       await monitorLog(env, "medium", "content", "content_collection_failed", error?.message || String(error));
       return render(env, screen, "تعذر جمع الأخبار حالياً: " + String(error?.message || error).slice(0, 250), { inline_keyboard: [[{ text: "إعادة المحاولة", callback_data: "content_collect" }], [{ text: "مركز المحتوى", callback_data: "content_center" }]] });
