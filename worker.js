@@ -1168,35 +1168,78 @@ async function showContentCenter(env, screen) {
 
 async function collectOfficialContentIdeas(env, maxItems = 25) {
   if (!(await ensureAutomationAppSchema(env))) throw new Error("D1 storage is unavailable");
-  const response = await fetch(H4_AUTOMATION_INDEX_URL, {
-    method: "GET", redirect: "manual",
-    headers: { accept: "text/html,application/xhtml+xml" }
-  });
-  if (!response.ok) throw new Error("Official PUBG MOBILE site returned HTTP " + response.status);
-  const html = await response.text();
-  const anchors = html.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+  const indexUrls = [
+    H4_AUTOMATION_INDEX_URL + "?xfsr=true",
+    H4_AUTOMATION_INDEX_URL,
+    "https://www.pubgmobile.com/en-US/news.shtml"
+  ];
   const found = new Map();
-  for (const anchor of anchors) {
-    const href = anchor.match(/href=["']([^"']+)["']/i)?.[1];
-    if (!href) continue;
-    let url;
-    try { url = new URL(href.replace(/&amp;/g, "&"), H4_AUTOMATION_INDEX_URL).href; } catch { continue; }
-    if (!isAllowedPubgSourceUrl(url)) continue;
-    const title = automationHtmlText(anchor).slice(0, 240);
-    if (title.length < 8) continue;
-    if (!/(news|event|update|announcement|version|patch|esports|notice|إعلان|تحديث)/i.test(title + " " + url)) continue;
-    const normalized = url.split("#")[0].replace(/\/$/, "");
-    if (!found.has(normalized)) found.set(normalized, { title, url: normalized });
+  const diagnostics = [];
+  for (const indexUrl of indexUrls) {
+    let response, html;
+    try {
+      response = await fetch(indexUrl, {
+        method: "GET", redirect: "follow",
+        headers: { accept: "text/html,application/xhtml+xml", "user-agent": "Mozilla/5.0 (compatible; H4T3ContentBot/1.0)" }
+      });
+      if (!response.ok) {
+        diagnostics.push({ url: indexUrl, status: response.status });
+        continue;
+      }
+      html = await response.text();
+    } catch (error) {
+      diagnostics.push({ url: indexUrl, error: String(error?.message || error).slice(0, 120) });
+      continue;
+    }
+    const before = found.size;
+    const addCandidate = (rawUrl, nearbyText = "") => {
+      if (!rawUrl || found.size >= maxItems) return;
+      let url;
+      try { url = new URL(rawUrl.replace(/&amp;/g, "&").replace(/\\/g, ""), indexUrl).href; } catch { return; }
+      if (!isAllowedPubgSourceUrl(url) || !/news-detail\\.shtml/i.test(url) || !/content_id=/i.test(url)) return;
+      const normalized = url.split("#")[0];
+      if (!found.has(normalized)) found.set(normalized, { title: automationHtmlText(nearbyText).slice(0, 240), url: normalized });
+    };
+    const anchors = html.match(/<a\\b[^>]*>[\\s\\S]*?<\\/a\\s*>/gi) || [];
+    for (const anchor of anchors) {
+      const href = anchor.match(/(?:href|data-href|data-url)=["']([^"']+)["']/i)?.[1];
+      if (!href) continue;
+      const text = automationHtmlText(anchor);
+      const contextIndex = html.indexOf(anchor);
+      const context = contextIndex >= 0 ? html.slice(Math.max(0, contextIndex - 280), Math.min(html.length, contextIndex + anchor.length + 280)) : anchor;
+      addCandidate(href, text.length >= 8 ? text : context);
+    }
+    const rawLinks = html.match(/(?:https?:)?\\/\\/www\\.pubgmobile\\.com\\/[^"'\\s<>]*news-detail\\.shtml\\?[^"'\\s<>]*content_id=[a-z0-9]+[^"'\\s<>]*/gi) || [];
+    for (const link of rawLinks) addCandidate(link.startsWith("//") ? "https:" + link : link, "");
+    const contentIds = html.match(/content_id\\s*[=:]\\s*["']?([a-f0-9]{20,64})/gi) || [];
+    for (const match of contentIds) {
+      const id = match.match(/([a-f0-9]{20,64})/i)?.[1];
+      if (id) addCandidate("/en-US/news-detail.shtml?content_id=" + id, "");
+    }
+    diagnostics.push({ url: indexUrl, status: response.status, bytes: html.length, anchors: anchors.length, candidates: found.size - before });
     if (found.size >= maxItems) break;
   }
   let inserted = 0;
+  let enriched = 0;
   for (const item of found.values()) {
+    let title = item.title;
+    try {
+      const article = await fetch(item.url, { method: "GET", redirect: "follow", headers: { accept: "text/html" } });
+      if (article.ok) {
+        const articleHtml = await article.text();
+        const titleMatch = articleHtml.match(/<meta\\b[^>]*(?:property|name)=["']og:title["'][^>]*content=["']([^"']+)["'][^>]*>/i) ||
+          articleHtml.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i);
+        if (titleMatch?.[1]) title = automationHtmlText(titleMatch[1]).slice(0, 240);
+      }
+    } catch {}
+    if (!title || title.length < 8) title = "PUBG MOBILE official announcement";
     const id = makeId("idea");
     const result = await env.DB.prepare("INSERT OR IGNORE INTO automation_ideas(id,source_name,source_url,discovered_at,topic,summary,factual_notes_json,rights_status,status,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?)")
-      .bind(id, "PUBG MOBILE official", item.url, Date.now(), item.title, "", JSON.stringify([{ title: item.title, url: item.url }]), "unknown", "new", item.url.toLowerCase()).run();
+      .bind(id, "PUBG MOBILE official", item.url, Date.now(), title, "", JSON.stringify([{ title, url: item.url }]), "unknown", "new", item.url.toLowerCase()).run();
     inserted += Number(result?.meta?.changes || 0);
+    enriched++;
   }
-  return { discovered: found.size, inserted };
+  return { discovered: found.size, inserted, diagnostics, enriched };
 }
 
 function parseAutomationJson(value) {
@@ -1295,7 +1338,7 @@ async function runScheduledContentDiscovery(env, now = Date.now()) {
     }
     await monitorLog(env, "low", "content", "scheduled_content_discovery",
       "فحص دوري لمصدر PUBG MOBILE الرسمي",
-      { discovered: result.discovered, inserted: result.inserted, draftsCreated: generated?.created || 0 });
+      { discovered: result.discovered, inserted: result.inserted, draftsCreated: generated?.created || 0, diagnostics: result.diagnostics });
   } catch (error) {
     await d1Run(env, `INSERT INTO automation_source_checks(source_url,last_checked_at,last_error)
       VALUES(?,?,?)
