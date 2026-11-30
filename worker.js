@@ -79,7 +79,7 @@ async function recordFileMetric(env, fileId, metric, amount = 1) {
 let H4_CAMPAIGN_RETRY_SCHEMA_READY = false;
 async function ensureCampaignRetrySchema(env) {
   if (H4_CAMPAIGN_RETRY_SCHEMA_READY || !d1Available(env)) return H4_CAMPAIGN_RETRY_SCHEMA_READY;
-  for (const [column, definition] of [["retry_mode","INTEGER NOT NULL DEFAULT 0"],["failed_total","INTEGER NOT NULL DEFAULT 0"],["channel_failed_total","INTEGER NOT NULL DEFAULT 0"]]) {
+  for (const [column, definition] of [["retry_mode","INTEGER NOT NULL DEFAULT 0"],["failed_total","INTEGER NOT NULL DEFAULT 0"],["channel_failed_total","INTEGER NOT NULL DEFAULT 0"],["automation_job_id","TEXT"],["automation_language","TEXT"]]) {
     try { await env.DB.prepare(`ALTER TABLE campaigns ADD COLUMN ${column} ${definition}`).run(); }
     catch (error) {
       if (!String(error?.message || error).toLowerCase().includes("duplicate column")) {
@@ -104,8 +104,8 @@ async function syncCampaignD1(env, c) {
   return await d1Run(env, `INSERT INTO campaigns(
     id,type,target,status,text,file_id,buttons_json,run_at,created_at,updated_at,sent,failed,
     channel_sent,channel_failed,channel_done,users_done,cursor,pending_keys_json,pending_index,
-    pending_list_complete,cancel_requested,retry_after_at,last_error,completed,retry_mode,failed_total,channel_failed_total
-  ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    pending_list_complete,cancel_requested,retry_after_at,last_error,completed,retry_mode,failed_total,channel_failed_total,automation_job_id,automation_language
+  ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   ON CONFLICT(id) DO UPDATE SET type=excluded.type,target=excluded.target,status=excluded.status,
     text=excluded.text,file_id=excluded.file_id,buttons_json=excluded.buttons_json,run_at=excluded.run_at,
     updated_at=excluded.updated_at,sent=excluded.sent,failed=excluded.failed,
@@ -114,14 +114,16 @@ async function syncCampaignD1(env, c) {
     pending_index=excluded.pending_index,pending_list_complete=excluded.pending_list_complete,
     cancel_requested=excluded.cancel_requested,retry_after_at=excluded.retry_after_at,
     last_error=excluded.last_error,completed=excluded.completed,retry_mode=excluded.retry_mode,
-    failed_total=excluded.failed_total,channel_failed_total=excluded.channel_failed_total`,
+    failed_total=excluded.failed_total,channel_failed_total=excluded.channel_failed_total,
+    automation_job_id=excluded.automation_job_id,automation_language=excluded.automation_language`,
     String(c.id), c.type || 'text', c.target || 'users', c.status || 'draft', c.text || '', c.file_id || null,
     JSON.stringify(c.buttons || []), c.runAt || null, Number(c.createdAt || now), now, Number(c.sent || 0),
     Number(c.failed || 0), Number(Boolean(c.channelSent)), Number(Boolean(c.channelFailed)),
     Number(Boolean(c.channelDone)), Number(Boolean(c.usersDone)), c.cursor || null,
     JSON.stringify(c.pendingUserKeys || []), Number(c.pendingUserIndex || 0),
     Number(Boolean(c.usersListComplete)), Number(Boolean(c.cancelRequested)), c.retryAfterAt || null,
-    c.lastError || null, Number(Boolean(c.completed)), Number(Boolean(c.retryMode)), Number(c.failedTotal ?? c.failed ?? 0), Number(c.channelFailedTotal ?? Boolean(c.channelFailed)));
+    c.lastError || null, Number(Boolean(c.completed)), Number(Boolean(c.retryMode)), Number(c.failedTotal ?? c.failed ?? 0), Number(c.channelFailedTotal ?? Boolean(c.channelFailed)),
+    c.automationJobId || null, c.automationLanguage || null);
 }
 async function recordCampaignRecipient(env, campaignId, userId, status, error = null, userRecord = null) {
   const write = () => d1Run(env, `INSERT INTO campaign_recipients(campaign_id,user_id,status,error,updated_at)
@@ -1949,6 +1951,7 @@ function campaignFromD1(row) {
   try { pendingUserKeys = JSON.parse(row.pending_keys_json || "[]"); } catch {}
   return {
     id:row.id,type:row.type,target:row.target,status:row.status,text:row.text,file_id:row.file_id,
+    automationJobId:row.automation_job_id || null,automationLanguage:row.automation_language || null,
     buttons,runAt:row.run_at,createdAt:row.created_at,updatedAt:row.updated_at,sent:Number(row.sent||0),failed:Number(row.failed||0),failedTotal:Number(row.failed_total ?? row.failed ?? 0),
     channelSent:Boolean(row.channel_sent),channelFailed:Boolean(row.channel_failed),channelFailedTotal:Number(row.channel_failed_total ?? row.channel_failed ?? 0),channelDone:Boolean(row.channel_done),
     usersDone:Boolean(row.users_done),cursor:row.cursor,pendingUserKeys,pendingUserIndex:Number(row.pending_index||0),
