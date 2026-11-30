@@ -1037,7 +1037,7 @@ function recurringKeyboard(language, shareEnabled = true, messageId = null) {
 }
 
 async function showRecurringMessages(env, screen) {
-  if (!(await ensureAutomationAppSchema(env))) return render(env, screen, "مركز الرسائل الدورية يحتاج ربط قاعدة D1 باسم DB. لم يتم استخدام KV كبديل.");
+  if (!(await ensureAutomationAppSchema(env))) return render(env, screen, "جداول الأتمتة غير مطبقة في قاعدة D1 بعد. لم يتم إنشاء أي جدول تلقائياً، ولم يُستخدم KV كبديل. طبّق migration على قاعدة تجريبية أولاً.");
   const rows = await d1All(env, "SELECT id,title,language_mode,times_per_day,send_times_json,active,next_run_at,sent_count FROM automation_recurring_messages ORDER BY created_at DESC LIMIT 25");
   const keyboard = (rows || []).map(row => [{
     text: (row.active ? "🟢 " : "⏸️ ") + row.title.slice(0, 38) + " — " + row.times_per_day + "× يومياً",
@@ -1146,7 +1146,7 @@ async function handleAutomationAdminMessage(env, message, state) {
 }
 
 async function showContentCenter(env, screen) {
-  if (!(await ensureAutomationAppSchema(env))) return render(env, screen, "مركز المحتوى يحتاج قاعدة D1 باسم DB. لم يتم حفظ أي بيانات في KV.");
+  if (!(await ensureAutomationAppSchema(env))) return render(env, screen, "جداول مركز المحتوى غير مطبقة في D1 بعد. لم يتم تعديل قاعدة البيانات تلقائياً أو حفظ بيانات في KV. طبّق migration على قاعدة تجريبية أولاً.");
   const counts = await d1First(env, "SELECT (SELECT COUNT(*) FROM automation_ideas WHERE status='new') AS ideas, (SELECT COUNT(*) FROM automation_content_jobs WHERE status='draft') AS drafts, (SELECT COUNT(*) FROM automation_content_jobs WHERE status='approved') AS approved, (SELECT COUNT(*) FROM automation_content_jobs WHERE status='published') AS published");
   const aiReady = Boolean(env?.AI?.run);
   return render(env, screen,
