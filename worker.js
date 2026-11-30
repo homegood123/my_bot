@@ -1386,10 +1386,21 @@ async function processRecurringMessageSchedules(env, now = Date.now()) {
       const result = await tg(env, "sendMessage", {
         chat_id: CHANNEL,
         text: messageText.slice(0, 3900),
-        reply_markup: recurringKeyboard(language, Boolean(row.share_enabled))
+        reply_markup: recurringKeyboard(language, false, null)
       });
       const sentAt = Date.now();
       const ok = Boolean(result?.ok);
+      if (ok && row.share_enabled && result?.result?.message_id) {
+        const permalinkMarkup = recurringKeyboard(language, true, result.result.message_id);
+        const edited = await tg(env, "editMessageReplyMarkup", {
+          chat_id: CHANNEL,
+          message_id: result.result.message_id,
+          reply_markup: permalinkMarkup
+        });
+        if (!edited?.ok) {
+          await monitorLog(env, "low", "publishing", "recurring_share_button_failed", edited?.description || "Could not add share button", { operation_id: row.id });
+        }
+      }
       await d1Run(env, "INSERT OR IGNORE INTO automation_recurring_runs(id,schedule_id,slot_at,sent_at,status,telegram_message_id,error) VALUES(?,?,?,?,?,?,?)",
         makeId("run"), row.id, slotAt, sentAt, ok ? "sent" : "failed", result?.result?.message_id ? String(result.result.message_id) : null, ok ? null : String(result?.description || "telegram_send_failed").slice(0, 400));
       if (ok) {
@@ -2604,8 +2615,13 @@ async function handleCallback(env, cb) {
     return render(env, screen, notice, { inline_keyboard: [[{ text: "إدارة الملفات", callback_data: `items:${state.categoryId}` }]] });
   }
   if (data === "campaign_discard") {
+    const state = await getState(env, userId);
+    if (state?.campaign?.automationJobId) {
+      await d1Run(env, "UPDATE automation_content_jobs SET status='draft',approved_by=NULL,approved_at=NULL,updated_at=? WHERE id=? AND status='approved'",
+        Date.now(), String(state.campaign.automationJobId));
+    }
     await clearState(env, userId);
-    return showCampaignMenu(env, screen);
+    return state?.campaign?.automationJobId ? showContentDraftList(env, screen) : showCampaignMenu(env, screen);
   }
   if (data === "campaign_confirm") {
     const state = await getState(env, userId);
@@ -2617,6 +2633,7 @@ async function handleCallback(env, cb) {
     const campaign = await queueCampaign(env, state.campaign);
     await clearState(env, userId);
     await processCampaign(env, campaign);
+    await recordAutomationCampaignPublication(env, campaign);
     return render(env, screen, `بدأ إرسال الإعلان فوراً. أُرسلت الدفعة الأولى؛ وسيكمل Cron بقية الإرسال.\nالحالة: ${campaign.status} — ناجح: ${campaign.sent || 0} — فشل: ${campaign.failed || 0}`, { inline_keyboard: [[{ text: "⬅️ الإعلانات", callback_data: "campaigns" }]] });
   }
 
