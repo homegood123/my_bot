@@ -1,86 +1,109 @@
-# H4_T3 Automation Engine (isolated branch)
+# H4_T3 content and recurring-message automation
 
-This branch contains an isolated content-automation layer. It does not modify `worker.js`,
-production bindings, the deployed Worker, Telegram webhook, or any live database.
+This work is isolated on `automation-engine`. The branch adds changes to `worker.js` as well as
+the `automation/` modules. It has **not** been deployed, merged, or applied to the live Worker,
+D1 database, KV namespace, webhook, or Telegram channel.
 
-## Existing bot capabilities reused later
+## Existing capabilities reused
 
-The current Worker already has campaign previews, explicit confirmation, scheduled campaigns,
-batch delivery, and D1-backed reporting with a KV compatibility path. The automation engine
-must create editorial drafts and pass approved content to that existing publishing path rather
-than implement a second campaign scheduler.
+The current bot already has campaign previews, an explicit confirmation button, scheduled
+campaigns, batch delivery, and D1 campaign reporting. The new content system reuses that campaign
+path rather than creating a second publisher.
 
-## Current isolated modules
+## Content Center
 
-- `pipeline.mjs`: campaign attribution helpers, job state transitions, and publish guards.
-- `content-engine.mjs`: allowlisted source collection, RSS/Atom parsing, official announcement
-  link extraction, bilingual draft prompting, output validation, and human approval/rejection.
-- `content-store.mjs`: D1 persistence, duplicate suppression, collection-to-draft orchestration,
-  review-queue listing, and approve/reject updates. It can retry ideas that have no draft yet.
-- `schema.sql`: staging-only D1 tables for ideas, source polling state, bilingual drafts,
-  publications, attribution, and daily metrics.
-- `*.test.mjs`: dependency-free Node.js tests.
+- Collects candidate announcement links from the official PUBG MOBILE site, using HTTPS and a
+  strict `pubgmobile.com` hostname allowlist.
+- Deduplicates links in D1 and keeps the source URL on every idea/draft.
+- Fetches the source page again before generation and passes its title, metadata description,
+  and bounded text excerpt to the AI model.
+- Generates Arabic Iraqi and English posts independently. The English version is not a literal
+  translation.
+- Requires human review. Approval opens the existing campaign preview; the post is not sent
+  until the admin confirms. Rejection is recorded in D1.
+- Uses the existing campaign scheduler and updates the automation publication record after an
+  immediate or scheduled send, including campaign retries.
 
-The isolated CI currently passes 24 Node.js tests and validates all six tables in an in-memory
-SQLite database. This does not validate a real Cloudflare D1 instance.
-
-Run tests:
-
-```sh
-node --test automation/*.test.mjs
-```
-
-## Editorial rules
+## Editorial requirements
 
 - Iraqi Arabic should sound like a real local gaming editor: clear, conversational, and not
   overloaded with slang. Avoid formal press-release language and canned AI hooks.
-- English is written independently for international players, not translated word-for-word.
+- English is written independently for international players.
 - Prefer useful player information: what changed, when it matters, who it affects, and what
   players should check next.
 - No filler, decorative punctuation, excessive emojis, fake urgency, hashtag stuffing, or
   repeated post templates. Zero emojis is the default; one relevant emoji is the maximum.
 - Topics may include official updates, maps, modes, events, legitimate rewards, performance
-  settings, gameplay tips, rank advice, and community questions.
+  settings, fair-play gameplay tips, rank advice, and community questions.
 - Never fabricate dates, rewards, features, regional availability, or official confirmation.
-  Label leaks and rumours clearly and keep source links attached to drafts.
-- Do not create or promote cheats, wallhacks, mod menus, account theft, bypasses, or exploits.
+  Label unconfirmed claims clearly and keep source links attached.
+- Do not create or promote cheats, wallhacks, aimbots, mod menus, account theft, bypasses, or
+  unfair-advantage tools.
 - Do not imply H4_T3 is affiliated with or endorsed by PUBG MOBILE.
 
-## Source collection
+## Recurring promotional messages
 
-The first configured source is the official PUBG MOBILE announcement index:
-`https://www.pubgmobile.com/en-US/home.shtml`
+- Admins can create Arabic, English, or bilingual channel messages.
+- Each schedule accepts 1 to 8 explicit daily times in `HH:MM`, interpreted in
+  `Asia/Baghdad`.
+- Messages can be paused, resumed, edited, deleted, and inspected through a D1 send history.
+- A message can include a **Share this post** button whose URL points to the exact Telegram
+  channel post, plus a bot link.
+- The scheduler reads and writes D1 only. It does not enumerate KV, call `KV.list()`, or write
+  user-specific KV state. Its admin wizard sessions also live in D1.
+- A D1 lock and unique `(schedule_id, slot_at)` constraint reduce duplicate dispatch risk.
 
-The collector is deliberately allowlisted to HTTPS hosts. Additional sources must be reviewed
-and explicitly added to the allowlist before collection. It does not crawl arbitrary URLs,
-follow redirects, or treat social posts and rumours as verified facts. A fetched announcement
-index can return zero links if the site's markup changes; that is a source-adapter issue, not
-proof that there are no announcements.
+## Storage and KV policy
 
-## Provider boundary
+- Automation ideas, drafts, reviews, schedules, and recurring-send history are stored in D1.
+- The campaign helper prefers D1 when available and keeps the legacy KV fallback for compatibility
+  with older campaigns. AI-draft review/confirmation state is also kept in D1.
+- No new KV namespace scans are introduced by Content Center or recurring-message scheduling.
+- The existing campaign list and other legacy bot features may still use their pre-existing KV
+  fallback paths.
 
-Draft generation accepts an injected `generateText(prompt, options)` provider. No AI provider,
-API key, or Cloudflare binding is assumed or embedded in source. The next integration step is
-to choose an available provider and test its output in staging. All generated drafts remain
-`draft` with `approvalRequired: true` until a human admin approves them.
+## AI provider
 
-## Safety and rollout
+The Worker uses the Cloudflare Workers AI binding named `AI` and defaults to model
+`@cf/qwen/qwen3.8-27b`. Set `AI_MODEL` to override the model. No AI key is embedded in source.
 
-- Never publish automatically in this phase.
-- Keep human approval enabled.
-- Use only original, licensed, or permissioned footage/audio.
-- Store API credentials as Worker secrets, never in source control.
-- Do not run D1 migrations against production from this branch.
-- Do not deploy this branch to the existing production Worker.
-- Validate SQL on a disposable SQLite/D1 database before any staging migration.
-- Do not assume TikTok or Instagram publishing is available without current official API
-  permissions and account eligibility.
+The currently deployed Worker settings were inspected read-only: the production script has D1
+and KV bindings but no `AI` binding. Therefore actual generation will remain unavailable until
+the binding is configured as a separately approved deployment change. The code reports this
+rather than silently falling back to an unrelated provider.
 
-## Next stages
+## Scheduling
 
-1. Validate schema and parser tests in isolation.
-2. Add staging persistence and a scheduled source poll with deduplication.
-3. Add an admin review surface for ideas and Arabic/English drafts.
-4. Connect an AI text provider through a secret or binding, never hard-code credentials.
-5. Pass approved drafts into the existing campaign preview/confirmation flow.
-6. Add media rendering and platform-specific publishing adapters only after separate API review.
+The deployed Worker currently has a one-minute Cron Trigger (`* * * * *`). Cloudflare Cron
+Triggers invoke the Worker's `scheduled()` handler in UTC. The branch extends that existing
+handler to process recurring-message due slots. This new behavior does not run on the deployed
+Worker until the branch is deliberately deployed.
+
+## Validation
+
+The latest successful branch CI run checked:
+
+- `node --check worker.js`
+- `node --test automation/*.test.mjs` — 24 tests passed
+- `automation/schema.sql` in an in-memory SQLite database — all 9 tables were created
+
+This validates JavaScript syntax, unit-level behavior, and SQLite schema syntax. It does not
+prove compatibility with the live D1 database, a real Workers AI inference request, Telegram
+delivery, or a deployed Cron invocation.
+
+Run tests locally:
+
+```sh
+node --check worker.js
+node --test automation/*.test.mjs
+```
+
+## Rollout boundary
+
+- Do not deploy this branch to the production Worker without explicit approval.
+- Do not apply the schema to production D1 without a backup and approved migration.
+- Do not send a live test message to the channel during development.
+- Keep human approval enabled for all AI-created content.
+- Use only original, licensed, or permissioned media.
+- TikTok/Instagram/YouTube publishing integrations remain separate work and require current
+  official API permissions and account eligibility.
