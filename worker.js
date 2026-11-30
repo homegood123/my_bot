@@ -79,7 +79,7 @@ async function recordFileMetric(env, fileId, metric, amount = 1) {
 let H4_CAMPAIGN_RETRY_SCHEMA_READY = false;
 async function ensureCampaignRetrySchema(env) {
   if (H4_CAMPAIGN_RETRY_SCHEMA_READY || !d1Available(env)) return H4_CAMPAIGN_RETRY_SCHEMA_READY;
-  for (const [column, definition] of [["retry_mode","INTEGER NOT NULL DEFAULT 0"],["failed_total","INTEGER NOT NULL DEFAULT 0"],["channel_failed_total","INTEGER NOT NULL DEFAULT 0"],["automation_job_id","TEXT"],["automation_language","TEXT"]]) {
+  for (const [column, definition] of [["retry_mode","INTEGER NOT NULL DEFAULT 0"],["failed_total","INTEGER NOT NULL DEFAULT 0"],["channel_failed_total","INTEGER NOT NULL DEFAULT 0"]]) {
     try { await env.DB.prepare(`ALTER TABLE campaigns ADD COLUMN ${column} ${definition}`).run(); }
     catch (error) {
       if (!String(error?.message || error).toLowerCase().includes("duplicate column")) {
@@ -104,8 +104,8 @@ async function syncCampaignD1(env, c) {
   return await d1Run(env, `INSERT INTO campaigns(
     id,type,target,status,text,file_id,buttons_json,run_at,created_at,updated_at,sent,failed,
     channel_sent,channel_failed,channel_done,users_done,cursor,pending_keys_json,pending_index,
-    pending_list_complete,cancel_requested,retry_after_at,last_error,completed,retry_mode,failed_total,channel_failed_total,automation_job_id,automation_language
-  ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    pending_list_complete,cancel_requested,retry_after_at,last_error,completed,retry_mode,failed_total,channel_failed_total
+  ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   ON CONFLICT(id) DO UPDATE SET type=excluded.type,target=excluded.target,status=excluded.status,
     text=excluded.text,file_id=excluded.file_id,buttons_json=excluded.buttons_json,run_at=excluded.run_at,
     updated_at=excluded.updated_at,sent=excluded.sent,failed=excluded.failed,
@@ -114,16 +114,14 @@ async function syncCampaignD1(env, c) {
     pending_index=excluded.pending_index,pending_list_complete=excluded.pending_list_complete,
     cancel_requested=excluded.cancel_requested,retry_after_at=excluded.retry_after_at,
     last_error=excluded.last_error,completed=excluded.completed,retry_mode=excluded.retry_mode,
-    failed_total=excluded.failed_total,channel_failed_total=excluded.channel_failed_total,
-    automation_job_id=excluded.automation_job_id,automation_language=excluded.automation_language`,
+    failed_total=excluded.failed_total,channel_failed_total=excluded.channel_failed_total`,
     String(c.id), c.type || 'text', c.target || 'users', c.status || 'draft', c.text || '', c.file_id || null,
     JSON.stringify(c.buttons || []), c.runAt || null, Number(c.createdAt || now), now, Number(c.sent || 0),
     Number(c.failed || 0), Number(Boolean(c.channelSent)), Number(Boolean(c.channelFailed)),
     Number(Boolean(c.channelDone)), Number(Boolean(c.usersDone)), c.cursor || null,
     JSON.stringify(c.pendingUserKeys || []), Number(c.pendingUserIndex || 0),
     Number(Boolean(c.usersListComplete)), Number(Boolean(c.cancelRequested)), c.retryAfterAt || null,
-    c.lastError || null, Number(Boolean(c.completed)), Number(Boolean(c.retryMode)), Number(c.failedTotal ?? c.failed ?? 0), Number(c.channelFailedTotal ?? Boolean(c.channelFailed)),
-    c.automationJobId || null, c.automationLanguage || null);
+    c.lastError || null, Number(Boolean(c.completed)), Number(Boolean(c.retryMode)), Number(c.failedTotal ?? c.failed ?? 0), Number(c.channelFailedTotal ?? Boolean(c.channelFailed)));
 }
 async function recordCampaignRecipient(env, campaignId, userId, status, error = null, userRecord = null) {
   const write = () => d1Run(env, `INSERT INTO campaign_recipients(campaign_id,user_id,status,error,updated_at)
@@ -919,27 +917,17 @@ const H4_RECURRING_MAX_PER_DAY = 8;
 async function ensureAutomationAppSchema(env) {
   if (H4_AUTOMATION_APP_SCHEMA_READY) return true;
   if (!d1Available(env)) return false;
-  const statements = [
-    "CREATE TABLE IF NOT EXISTS automation_ideas (id TEXT PRIMARY KEY, source_name TEXT NOT NULL, source_url TEXT, source_published_at INTEGER, discovered_at INTEGER NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL, factual_notes_json TEXT NOT NULL DEFAULT '[]', rights_status TEXT NOT NULL DEFAULT 'unknown' CHECK(rights_status IN ('unknown','original','licensed','permissioned','rejected')), status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','selected','rejected','used')), dedupe_key TEXT NOT NULL UNIQUE)",
-    "CREATE TABLE IF NOT EXISTS automation_content_jobs (id TEXT PRIMARY KEY, idea_id TEXT REFERENCES automation_ideas(id), title TEXT NOT NULL, script_text TEXT NOT NULL, language TEXT NOT NULL DEFAULT 'ar+en', dialect TEXT NOT NULL DEFAULT 'iraqi', format TEXT NOT NULL DEFAULT 'short_vertical', bilingual_content_json TEXT NOT NULL DEFAULT '{}', editor_note TEXT, source_name TEXT, source_url TEXT, style_profile TEXT NOT NULL DEFAULT 'iraqi_gaming_natural', status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','approved','rejected','queued','producing','ready','scheduled','published','failed','cancelled')), approval_required INTEGER NOT NULL DEFAULT 1 CHECK(approval_required IN (0,1)), approved_by TEXT, approved_at INTEGER, rejected_by TEXT, rejected_at INTEGER, rejection_reason TEXT, media_object_key TEXT, thumbnail_object_key TEXT, captions_object_key TEXT, duration_seconds INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_error TEXT)",
-    "CREATE INDEX IF NOT EXISTS idx_automation_jobs_status_created ON automation_content_jobs(status, created_at)",
-    "CREATE TABLE IF NOT EXISTS automation_publications (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES automation_content_jobs(id) ON DELETE CASCADE, platform TEXT NOT NULL CHECK(platform IN ('telegram','youtube','tiktok','instagram')), status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','dry_run','scheduled','publishing','published','retry','failed','cancelled')), scheduled_at INTEGER, published_at INTEGER, external_post_id TEXT, public_url TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(job_id, platform))",
-    "CREATE TABLE IF NOT EXISTS automation_attribution (id TEXT PRIMARY KEY, telegram_user_id TEXT NOT NULL, campaign_code TEXT NOT NULL, platform TEXT, content_id TEXT, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, UNIQUE(telegram_user_id, campaign_code))",
-    "CREATE TABLE IF NOT EXISTS automation_metrics_daily (id TEXT PRIMARY KEY, platform TEXT NOT NULL, content_id TEXT NOT NULL, metric_date TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0, likes INTEGER NOT NULL DEFAULT 0, comments INTEGER NOT NULL DEFAULT 0, shares INTEGER NOT NULL DEFAULT 0, clicks INTEGER NOT NULL DEFAULT 0, attributed_joins INTEGER NOT NULL DEFAULT 0, collected_at INTEGER NOT NULL, UNIQUE(platform, content_id, metric_date))",
-    "CREATE TABLE IF NOT EXISTS automation_admin_sessions (admin_id TEXT PRIMARY KEY, session_json TEXT NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS automation_recurring_messages (id TEXT PRIMARY KEY, title TEXT NOT NULL, body_ar TEXT, body_en TEXT, language_mode TEXT NOT NULL DEFAULT 'ar' CHECK(language_mode IN ('ar','en','both')), times_per_day INTEGER NOT NULL CHECK(times_per_day BETWEEN 1 AND 8), send_times_json TEXT NOT NULL, timezone TEXT NOT NULL DEFAULT 'Asia/Baghdad', share_enabled INTEGER NOT NULL DEFAULT 1 CHECK(share_enabled IN (0,1)), active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), next_run_at INTEGER NOT NULL, last_sent_at INTEGER, sent_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS idx_automation_recurring_due ON automation_recurring_messages(active, next_run_at)",
-    "CREATE TABLE IF NOT EXISTS automation_recurring_runs (id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL REFERENCES automation_recurring_messages(id) ON DELETE CASCADE, slot_at INTEGER NOT NULL, sent_at INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('sent','failed')), telegram_message_id TEXT, error TEXT, UNIQUE(schedule_id, slot_at))",
-    "CREATE INDEX IF NOT EXISTS idx_automation_recurring_history ON automation_recurring_runs(schedule_id, sent_at DESC)"
-  ];
-  try {
-    for (const sql of statements) await env.DB.prepare(sql).run();
-    H4_AUTOMATION_APP_SCHEMA_READY = true;
-    return true;
-  } catch (error) {
-    console.error("Automation schema initialization failed:", error?.message || error);
-    return false;
-  }
+  // Read-only readiness check: never migrate or create production tables implicitly.
+  const row = await d1First(env, `SELECT COUNT(*) AS count FROM sqlite_master
+    WHERE type='table' AND name IN (
+      'automation_ideas','automation_source_checks','automation_content_jobs',
+      'automation_publications','automation_attribution','automation_metrics_daily',
+      'automation_admin_sessions','automation_recurring_messages',
+      'automation_recurring_runs','automation_campaign_metadata'
+    )`);
+  if (Number(row?.count || 0) !== 10) return false;
+  H4_AUTOMATION_APP_SCHEMA_READY = true;
+  return true;
 }
 
 async function getAutomationAdminState(env, adminId) {
@@ -1936,11 +1924,41 @@ async function startCampaign(env, screen, scheduled) {
   await setState(env, screen.userId, { action: scheduled ? "campaign_schedule_content" : "campaign_content", chatId: screen.chatId, messageId: screen.messageId });
   return render(env, screen, "أرسل نص الإعلان، أو صورة/فيديو مع وصف.\nبعدها تختار الجمهور وتضيف زر رابط اختياري:");
 }
+async function saveAutomationCampaignMetadata(env, campaign) {
+  if (!campaign?.automationJobId) return true;
+  const now = Date.now();
+  const result = await d1Run(env, `INSERT INTO automation_campaign_metadata
+    (campaign_id,job_id,language,created_at,updated_at) VALUES(?,?,?,?,?)
+    ON CONFLICT(campaign_id) DO UPDATE SET job_id=excluded.job_id,
+      language=excluded.language,updated_at=excluded.updated_at`,
+    String(campaign.id), String(campaign.automationJobId),
+    campaign.automationLanguage === "en" ? "en" : "ar", now, now);
+  return Boolean(result);
+}
+
+async function loadAutomationCampaignMetadata(env, campaign) {
+  if (!campaign?.id || !d1Available(env)) return campaign;
+  const row = await d1First(env, "SELECT job_id,language FROM automation_campaign_metadata WHERE campaign_id=?", String(campaign.id));
+  if (row) {
+    campaign.automationJobId = row.job_id;
+    campaign.automationLanguage = row.language;
+  }
+  return campaign;
+}
+
 async function saveCampaign(env, campaign) {
   campaign.updatedAt = Date.now();
   if (d1Available(env) && await ensureCampaignRetrySchema(env)) {
     const saved = await syncCampaignD1(env, campaign);
-    if (saved) return saved;
+    if (saved) {
+      if (campaign.automationJobId && !(await saveAutomationCampaignMetadata(env, campaign))) {
+        throw new Error("D1 automation campaign metadata is unavailable; KV fallback is disabled for AI content campaigns");
+      }
+      return saved;
+    }
+  }
+  if (campaign.automationJobId) {
+    throw new Error("D1 is required for AI content campaigns; refusing to write this campaign to KV");
   }
   return env.FILES_KV.put(`${CAMPAIGN_PREFIX}${campaign.id}`, JSON.stringify(campaign));
 }
@@ -1951,7 +1969,6 @@ function campaignFromD1(row) {
   try { pendingUserKeys = JSON.parse(row.pending_keys_json || "[]"); } catch {}
   return {
     id:row.id,type:row.type,target:row.target,status:row.status,text:row.text,file_id:row.file_id,
-    automationJobId:row.automation_job_id || null,automationLanguage:row.automation_language || null,
     buttons,runAt:row.run_at,createdAt:row.created_at,updatedAt:row.updated_at,sent:Number(row.sent||0),failed:Number(row.failed||0),failedTotal:Number(row.failed_total ?? row.failed ?? 0),
     channelSent:Boolean(row.channel_sent),channelFailed:Boolean(row.channel_failed),channelFailedTotal:Number(row.channel_failed_total ?? row.channel_failed ?? 0),channelDone:Boolean(row.channel_done),
     usersDone:Boolean(row.users_done),cursor:row.cursor,pendingUserKeys,pendingUserIndex:Number(row.pending_index||0),
@@ -1960,11 +1977,10 @@ function campaignFromD1(row) {
   };
 }
 async function loadCampaign(env, id) {
-  const [row, cached] = await Promise.all([
-    d1First(env, "SELECT * FROM campaigns WHERE id=?", String(id)),
-    env.FILES_KV.get(`${CAMPAIGN_PREFIX}${id}`, "json")
-  ]);
-  const durable = row ? campaignFromD1(row) : null;
+  const row = await d1First(env, "SELECT * FROM campaigns WHERE id=?", String(id));
+  const durable = row ? await loadAutomationCampaignMetadata(env, campaignFromD1(row)) : null;
+  if (durable?.automationJobId) return durable; // Avoid a KV read for AI-created campaigns.
+  const cached = await env.FILES_KV.get(`${CAMPAIGN_PREFIX}${id}`, "json");
   if (cached && (!durable || Number(cached.updatedAt || cached.createdAt || 0) > Number(durable.updatedAt || durable.createdAt || 0))) return cached;
   return durable || cached;
 }
@@ -3881,7 +3897,7 @@ export default {
       try {
         const dueRows = await d1All(env, "SELECT * FROM campaigns WHERE status IN ('scheduled','queued','sending') AND (run_at IS NULL OR run_at<=?) AND (retry_after_at IS NULL OR retry_after_at<=?) ORDER BY COALESCE(run_at,created_at) ASC LIMIT 10", now, now);
         for (const row of (dueRows || [])) {
-          const campaign = campaignFromD1(row);
+          const campaign = await loadAutomationCampaignMetadata(env, campaignFromD1(row));
           if (campaign && ['scheduled','queued','sending'].includes(campaign.status)) {
             await processCampaign(env, campaign);
             await recordAutomationCampaignPublication(env, campaign);
