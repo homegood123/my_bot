@@ -5,11 +5,13 @@ on:
     branches: [automation-engine]
     paths:
       - "automation/**"
+      - "worker.js"
       - ".github/workflows/automation-tests.yml"
   pull_request:
     branches: [main]
     paths:
       - "automation/**"
+      - "worker.js"
 
 permissions:
   contents: read
@@ -24,6 +26,8 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Check Worker JavaScript syntax
+        run: node --check worker.js
       - name: Run automation unit tests
         run: node --test automation/*.test.mjs
       - name: Validate staging SQL schema with SQLite
@@ -43,6 +47,9 @@ jobs:
               "automation_publications",
               "automation_attribution",
               "automation_metrics_daily",
+              "automation_admin_sessions",
+              "automation_recurring_messages",
+              "automation_recurring_runs",
           }
           missing = expected - names
           if missing:
