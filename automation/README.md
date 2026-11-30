@@ -13,7 +13,8 @@ path rather than creating a second publisher.
 ## Content Center
 
 - Collects candidate announcement links from the official PUBG MOBILE site, using HTTPS and a
-  strict `pubgmobile.com` hostname allowlist.
+  strict `pubgmobile.com` hostname allowlist. The scheduled handler checks this source every
+  six hours and has a manual collection button too.
 - Deduplicates links in D1 and keeps the source URL on every idea/draft.
 - Fetches the source page again before generation and passes its title, metadata description,
   and bounded text excerpt to the AI model.
@@ -52,6 +53,16 @@ path rather than creating a second publisher.
 - The scheduler reads and writes D1 only. It does not enumerate KV, call `KV.list()`, or write
   user-specific KV state. Its admin wizard sessions also live in D1.
 - A D1 lock and unique `(schedule_id, slot_at)` constraint reduce duplicate dispatch risk.
+
+## Scheduled idea and draft creation
+
+- The existing one-minute Cron handler checks the official announcement index every six hours.
+- Newly discovered links are stored in D1 and deduplicated by source URL.
+- AI draft generation can also run on that cycle when the Workers AI binding is present and
+  `AUTO_DRAFT_ENABLED=true`. It creates at most two drafts per cycle, and every draft still
+  requires admin approval.
+- The default is collection-only plus manual draft generation. This avoids unexpected AI usage
+  until the account owner explicitly enables scheduled generation.
 
 ## Storage and KV policy
 
