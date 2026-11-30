@@ -1,6 +1,4 @@
 -- H4_T3 automation schema. Apply only to a disposable/staging D1 database first.
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS automation_ideas (
   id TEXT PRIMARY KEY,
   source_name TEXT NOT NULL,
