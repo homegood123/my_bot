@@ -21,9 +21,9 @@ test("rejects invalid campaign inputs", () => {
 });
 
 test("enforces approval before queueing", () => {
-  const job = { status: "draft", approval_required: 1 };
-  assert.throws(() => transitionJob(job, "approved"));
-  const approved = { ...job, status: "approved", approved_at: 123 };
+  const unapproved = { status: "approved", approval_required: 1 };
+  assert.throws(() => transitionJob(unapproved, "queued"));
+  const approved = { ...unapproved, approved_at: 123 };
   assert.equal(transitionJob(approved, "queued", 456).updated_at, 456);
 });
 
