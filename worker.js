@@ -1031,16 +1031,17 @@ function nextRecurringTimestamp(times, afterMs = Date.now()) {
   throw new Error("Could not calculate next recurring send time");
 }
 
-function recurringShareUrl(language) {
+function recurringShareUrl(language, messageId = null) {
   const shareText = language === "en"
     ? "Follow Files Tanjiro for PUBG MOBILE updates and guides."
     : "تابع قناة ملفات تانجيرو للتحديثات والشروحات ومحتوى اللاعبين.";
-  return "https://t.me/share/url?url=" + encodeURIComponent(CHANNEL_URL) + "&text=" + encodeURIComponent(shareText);
+  const target = messageId ? CHANNEL_URL + "/" + String(messageId) : CHANNEL_URL;
+  return "https://t.me/share/url?url=" + encodeURIComponent(target) + "&text=" + encodeURIComponent(shareText);
 }
 
-function recurringKeyboard(language, shareEnabled = true) {
+function recurringKeyboard(language, shareEnabled = true, messageId = null) {
   const buttons = [[{ text: language === "en" ? "Open channel" : "فتح القناة", url: CHANNEL_URL }]];
-  if (shareEnabled) buttons.push([{ text: language === "en" ? "Share channel" : "شارك القناة", url: recurringShareUrl(language) }]);
+  if (shareEnabled) buttons.push([{ text: language === "en" ? "Share this post" : "شارك الرسالة", url: recurringShareUrl(language, messageId) }]);
   buttons.push([{ text: language === "en" ? "Get content from the bot" : "الحصول على المحتوى من البوت", url: "https://t.me/" + BOT_USERNAME }]);
   return { inline_keyboard: buttons };
 }
@@ -1338,7 +1339,7 @@ async function beginApprovedContentCampaign(env, screen, id, language) {
   if (Number(updated?.meta?.changes || 0) < 1) return render(env, screen, "تمت مراجعة هذه المسودة مسبقاً.");
   const shareText = language === "en" ? "Follow Files Tanjiro for PUBG MOBILE updates and guides." : "تابع قناة ملفات تانجيرو للتحديثات والشروحات ومحتوى اللاعبين.";
   const campaign = {
-    id: makeId("ad"), automationJobId: String(id), type: "text", target: "channel",
+    id: makeId("ad"), automationJobId: String(id), automationLanguage: language, type: "text", target: "channel",
     text, status: "draft", createdAt: now,
     buttons: [
       { text: language === "en" ? "Share channel" : "شارك القناة", url: "https://t.me/share/url?url=" + encodeURIComponent(CHANNEL_URL) + "&text=" + encodeURIComponent(shareText) },
@@ -1386,16 +1387,15 @@ async function processRecurringMessageSchedules(env, now = Date.now()) {
       const result = await tg(env, "sendMessage", {
         chat_id: CHANNEL,
         text: messageText.slice(0, 3900),
-        reply_markup: recurringKeyboard(language, false, null)
+        reply_markup: recurringKeyboard(language, false)
       });
       const sentAt = Date.now();
       const ok = Boolean(result?.ok);
       if (ok && row.share_enabled && result?.result?.message_id) {
-        const permalinkMarkup = recurringKeyboard(language, true, result.result.message_id);
         const edited = await tg(env, "editMessageReplyMarkup", {
           chat_id: CHANNEL,
           message_id: result.result.message_id,
-          reply_markup: permalinkMarkup
+          reply_markup: recurringKeyboard(language, true, result.result.message_id)
         });
         if (!edited?.ok) {
           await monitorLog(env, "low", "publishing", "recurring_share_button_failed", edited?.description || "Could not add share button", { operation_id: row.id });
@@ -2062,6 +2062,23 @@ async function processCampaign(env, campaign) {
       campaign.channelSent = true;
       campaign.channelDone = true;
       delete campaign.retryAfterAt;
+      if (campaign.automationJobId && result?.result?.message_id) {
+        const language = campaign.automationLanguage === "en" ? "en" : "ar";
+        const shareText = language === "en"
+          ? "Follow Files Tanjiro for PUBG MOBILE updates and guides."
+          : "تابع قناة ملفات تانجيرو للتحديثات والشروحات ومحتوى اللاعبين.";
+        const buttons = Array.isArray(campaign.buttons) ? campaign.buttons.map(button => ({ ...button })) : [];
+        if (buttons.length) {
+          buttons[0].text = language === "en" ? "Share this post" : "شارك المنشور";
+          buttons[0].url = "https://t.me/share/url?url=" + encodeURIComponent(CHANNEL_URL + "/" + String(result.result.message_id)) + "&text=" + encodeURIComponent(shareText);
+          const edited = await tg(env, "editMessageReplyMarkup", {
+            chat_id: CHANNEL,
+            message_id: result.result.message_id,
+            reply_markup: campaignMarkup({ ...campaign, buttons })
+          });
+          if (!edited?.ok) await monitorLog(env, "low", "publishing", "content_share_button_failed", edited?.description || "Could not add post share link", { operation_id: campaign.id });
+        }
+      }
     } else if (result?.error_code === 429 || Number(result?.error_code || 0) >= 500) {
       campaign.retryAfterAt = Date.now() + Math.max(5000, Number(result?.parameters?.retry_after || 60) * 1000);
       campaign.channelFailed = true;
