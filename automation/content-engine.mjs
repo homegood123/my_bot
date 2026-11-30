@@ -111,7 +111,7 @@ function makeDedupeKey(item) {
 }
 
 export async function collectIdeas({
-  sources,
+  sources = DEFAULT_SOURCES,
   fetchImpl = fetch,
   maxItemsPerSource = 30,
   allowedHosts = DEFAULT_ALLOWED_HOSTS
@@ -170,7 +170,9 @@ export function buildBilingualPrompt(idea, options = {}) {
     '{"ar":{"title":"...","body":"...","hashtags":["..."]},"en":{"title":"...","body":"...","hashtags":["..."]},"editor_note":"..."}',
     "",
     "EDITORIAL RULES:",
-    "- Arabic must sound like a real Iraqi PUBG player/editor: natural, clear Iraqi dialect, not forced slang and not formal press-release Arabic.",
+    "- Arabic must sound like a real Iraqi PUBG player/editor: natural, clear Iraqi dialect, not forced slang and not formal press-release Arabic. Use local wording sparingly; never imitate a stereotype or stuff the post with slang.
+    "- Prioritize player interests when supported by the source: update details, events, maps, modes, legitimate rewards, performance/settings tips, rank progress, squad play, and useful community discussion. Mention Iraq/region timing only when the source confirms it.
+    "- Never use fake free-UC claims, fake giveaways, or clickbait promises to attract Iraqi players.",
     "- English must be written naturally for international PUBG MOBILE players. Do not translate the Arabic version word-for-word.",
     "- Avoid AI-sounding openings, generic hype, fake urgency, repeated hooks, filler, and phrases such as 'استعدوا' or 'لا تفوتوا الفرصة' unless genuinely justified.",
     "- Use punctuation only where a person would naturally use it. No decorative separators, excessive exclamation marks, or emoji strings. Use zero or one relevant emoji at most; zero is preferred.",
