@@ -1,0 +1,51 @@
+name: Automation engine tests
+
+on:
+  push:
+    branches: [automation-engine]
+    paths:
+      - "automation/**"
+      - ".github/workflows/automation-tests.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "automation/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run automation unit tests
+        run: node --test automation/*.test.mjs
+      - name: Validate staging SQL schema with SQLite
+        run: |
+          python - <<'PY'
+          import sqlite3
+          from pathlib import Path
+          db = sqlite3.connect(":memory:")
+          db.executescript(Path("automation/schema.sql").read_text(encoding="utf-8"))
+          names = {row[0] for row in db.execute(
+              "SELECT name FROM sqlite_master WHERE type='table'"
+          )}
+          expected = {
+              "automation_ideas",
+              "automation_source_checks",
+              "automation_content_jobs",
+              "automation_publications",
+              "automation_attribution",
+              "automation_metrics_daily",
+          }
+          missing = expected - names
+          if missing:
+              raise SystemExit(f"Missing tables: {sorted(missing)}")
+          print(f"Validated {len(expected)} automation tables in an in-memory SQLite database.")
+          PY
