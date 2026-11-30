@@ -92,5 +92,5 @@ test("review updates only a pending draft", async () => {
   assert.match(db.calls[0].sql, /WHERE id=\? AND status='draft' AND approval_required=1/);
   const rejected = await reviewDraft(db, { jobId: "job-2", decision: "reject", reviewerId: "admin-1", reason: "Check source" });
   assert.deepEqual(rejected, { changed: true, status: "rejected" });
-  assert.throws(() => reviewDraft(db, { jobId: "job-1", decision: "publish", reviewerId: "admin-1" }), /Decision must be/);
+  await assert.rejects(reviewDraft(db, { jobId: "job-1", decision: "publish", reviewerId: "admin-1" }), /Decision must be/);
 });
