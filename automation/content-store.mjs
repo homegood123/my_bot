@@ -1,4 +1,4 @@
-import { collectIdeas, generateBilingualDraft } from "./content-engine.mjs";
+import { collectIdeas, DEFAULT_SOURCES, generateBilingualDraft } from "./content-engine.mjs";
 
 function requireDb(db) {
   if (!db?.prepare) throw new TypeError("A D1-compatible database binding is required");
@@ -44,9 +44,9 @@ export async function saveIdeas(db, ideas, options = {}) {
   return { inserted, received: (ideas || []).length, ideas: savedIdeas };
 }
 
-export async function collectAndSaveIdeas(db, options) {
+export async function collectAndSaveIdeas(db, options = {}) {
   requireDb(db);
-  const collected = await collectIdeas(options);
+  const collected = await collectIdeas({ ...options, sources: options.sources || DEFAULT_SOURCES });
   const saved = await saveIdeas(db, collected.ideas, { now: options?.now, idFactory: options?.idFactory });
   return { ...collected, ...saved };
 }
