@@ -1155,6 +1155,7 @@ async function showContentCenter(env, screen) {
     "\nالمعتمدة: " + Number(counts?.approved || 0) +
     "\nالمنشورة: " + Number(counts?.published || 0) +
     "\n\nWorkers AI: " + (aiReady ? "مرتبط" : "غير مربوط — أضف binding باسم AI في إعدادات Worker") +
+    "\nتوليد المسودات التلقائي كل 6 ساعات: " + (String(env.AUTO_DRAFT_ENABLED || "").toLowerCase() === "true" && aiReady ? "مفعّل" : "متوقف، ويمكنك التوليد يدوياً") +
     "\nالتخزين: D1 فقط. جمع الأخبار لا يمسح KV.",
     { inline_keyboard: [
       [{ text: "🔎 جمع أخبار وأفكار PUBG", callback_data: "content_collect" }],
@@ -1279,8 +1280,9 @@ const H4_AUTOMATION_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
 async function runScheduledContentDiscovery(env, now = Date.now()) {
   if (!(await ensureAutomationAppSchema(env))) return;
   const sourceUrl = H4_AUTOMATION_INDEX_URL;
-  const previous = await d1First(env, "SELECT last_success_at FROM automation_source_checks WHERE source_url=?", sourceUrl);
-  if (Number(previous?.last_success_at || 0) > 0 && now - Number(previous.last_success_at) < H4_AUTOMATION_REFRESH_INTERVAL_MS) return;
+  const previous = await d1First(env, "SELECT last_checked_at,last_success_at FROM automation_source_checks WHERE source_url=?", sourceUrl);
+  const lastCheck = Number(previous?.last_checked_at || previous?.last_success_at || 0);
+  if (lastCheck > 0 && now - lastCheck < H4_AUTOMATION_REFRESH_INTERVAL_MS) return;
   try {
     const result = await collectOfficialContentIdeas(env, 30);
     await d1Run(env, `INSERT INTO automation_source_checks(source_url,last_checked_at,last_success_at,last_error)
