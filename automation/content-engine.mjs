@@ -2,8 +2,13 @@ const DEFAULT_ALLOWED_HOSTS = Object.freeze(["pubgmobile.com"]);
 const MAX_TITLE = 240;
 const MAX_SUMMARY = 4000;
 
+export const DEFAULT_SOURCES = Object.freeze([
+  { name: "PUBG MOBILE official announcements", type: "html", url: "https://www.pubgmobile.com/en-US/home.shtml" }
+]);
+
 function cleanText(value) {
   return decodeEntities(String(value || "")
+    .replace(/<!\\[CDATA\\[|\\]\\]>/g, " ")
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]+>/g, " "))
