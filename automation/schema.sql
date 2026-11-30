@@ -159,3 +159,17 @@ CREATE TABLE IF NOT EXISTS automation_recurring_runs (
 
 CREATE INDEX IF NOT EXISTS idx_automation_recurring_history
   ON automation_recurring_runs(schedule_id, sent_at DESC);
+
+-- Maps an existing campaign row to its originating AI content draft without
+-- changing the legacy campaigns table or adding columns to it.
+CREATE TABLE IF NOT EXISTS automation_campaign_metadata (
+  campaign_id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES automation_content_jobs(id) ON DELETE CASCADE,
+  language TEXT NOT NULL CHECK (language IN ('ar','en')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(job_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_campaign_metadata_job
+  ON automation_campaign_metadata(job_id);
