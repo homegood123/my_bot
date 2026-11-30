@@ -112,3 +112,50 @@ CREATE TABLE IF NOT EXISTS automation_metrics_daily (
   collected_at INTEGER NOT NULL,
   UNIQUE(platform, content_id, metric_date)
 );
+
+CREATE TABLE IF NOT EXISTS automation_admin_sessions (
+  admin_id TEXT PRIMARY KEY,
+  session_json TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS automation_recurring_messages (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  body_ar TEXT,
+  body_en TEXT,
+  language_mode TEXT NOT NULL DEFAULT 'ar'
+    CHECK (language_mode IN ('ar','en','both')),
+  times_per_day INTEGER NOT NULL
+    CHECK (times_per_day BETWEEN 1 AND 8),
+  send_times_json TEXT NOT NULL,
+  timezone TEXT NOT NULL DEFAULT 'Asia/Baghdad',
+  share_enabled INTEGER NOT NULL DEFAULT 1
+    CHECK (share_enabled IN (0,1)),
+  active INTEGER NOT NULL DEFAULT 1
+    CHECK (active IN (0,1)),
+  next_run_at INTEGER NOT NULL,
+  last_sent_at INTEGER,
+  sent_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_recurring_due
+  ON automation_recurring_messages(active, next_run_at);
+
+CREATE TABLE IF NOT EXISTS automation_recurring_runs (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL REFERENCES automation_recurring_messages(id) ON DELETE CASCADE,
+  slot_at INTEGER NOT NULL,
+  sent_at INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('sent','failed')),
+  telegram_message_id TEXT,
+  error TEXT,
+  UNIQUE(schedule_id, slot_at)
+);
+
+CREATE INDEX IF NOT EXISTS idx_automation_recurring_history
+  ON automation_recurring_runs(schedule_id, sent_at DESC);
