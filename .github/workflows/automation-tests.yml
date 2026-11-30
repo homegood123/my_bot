@@ -50,6 +50,7 @@ jobs:
               "automation_admin_sessions",
               "automation_recurring_messages",
               "automation_recurring_runs",
+              "automation_campaign_metadata",
           }
           missing = expected - names
           if missing:
