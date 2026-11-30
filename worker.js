@@ -908,6 +908,506 @@ async function showItem(env, screen, categoryId, itemId) {
   }
 }
 
+
+let H4_AUTOMATION_APP_SCHEMA_READY = false;
+const H4_AUTOMATION_INDEX_URL = "https://www.pubgmobile.com/en-US/home.shtml";
+const H4_AUTOMATION_DEFAULT_MODEL = "@cf/qwen/qwen3.8-27b";
+const H4_RECURRING_MAX_PER_DAY = 8;
+
+async function ensureAutomationAppSchema(env) {
+  if (H4_AUTOMATION_APP_SCHEMA_READY) return true;
+  if (!d1Available(env)) return false;
+  const statements = [
+    "CREATE TABLE IF NOT EXISTS automation_ideas (id TEXT PRIMARY KEY, source_name TEXT NOT NULL, source_url TEXT, source_published_at INTEGER, discovered_at INTEGER NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL, factual_notes_json TEXT NOT NULL DEFAULT '[]', rights_status TEXT NOT NULL DEFAULT 'unknown' CHECK(rights_status IN ('unknown','original','licensed','permissioned','rejected')), status TEXT NOT NULL DEFAULT 'new' CHECK(status IN ('new','selected','rejected','used')), dedupe_key TEXT NOT NULL UNIQUE)",
+    "CREATE TABLE IF NOT EXISTS automation_content_jobs (id TEXT PRIMARY KEY, idea_id TEXT REFERENCES automation_ideas(id), title TEXT NOT NULL, script_text TEXT NOT NULL, language TEXT NOT NULL DEFAULT 'ar+en', dialect TEXT NOT NULL DEFAULT 'iraqi', format TEXT NOT NULL DEFAULT 'short_vertical', bilingual_content_json TEXT NOT NULL DEFAULT '{}', editor_note TEXT, source_name TEXT, source_url TEXT, style_profile TEXT NOT NULL DEFAULT 'iraqi_gaming_natural', status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','approved','rejected','queued','producing','ready','scheduled','published','failed','cancelled')), approval_required INTEGER NOT NULL DEFAULT 1 CHECK(approval_required IN (0,1)), approved_by TEXT, approved_at INTEGER, rejected_by TEXT, rejected_at INTEGER, rejection_reason TEXT, media_object_key TEXT, thumbnail_object_key TEXT, captions_object_key TEXT, duration_seconds INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_error TEXT)",
+    "CREATE INDEX IF NOT EXISTS idx_automation_jobs_status_created ON automation_content_jobs(status, created_at)",
+    "CREATE TABLE IF NOT EXISTS automation_publications (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES automation_content_jobs(id) ON DELETE CASCADE, platform TEXT NOT NULL CHECK(platform IN ('telegram','youtube','tiktok','instagram')), status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','dry_run','scheduled','publishing','published','retry','failed','cancelled')), scheduled_at INTEGER, published_at INTEGER, external_post_id TEXT, public_url TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(job_id, platform))",
+    "CREATE TABLE IF NOT EXISTS automation_attribution (id TEXT PRIMARY KEY, telegram_user_id TEXT NOT NULL, campaign_code TEXT NOT NULL, platform TEXT, content_id TEXT, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, UNIQUE(telegram_user_id, campaign_code))",
+    "CREATE TABLE IF NOT EXISTS automation_metrics_daily (id TEXT PRIMARY KEY, platform TEXT NOT NULL, content_id TEXT NOT NULL, metric_date TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0, likes INTEGER NOT NULL DEFAULT 0, comments INTEGER NOT NULL DEFAULT 0, shares INTEGER NOT NULL DEFAULT 0, clicks INTEGER NOT NULL DEFAULT 0, attributed_joins INTEGER NOT NULL DEFAULT 0, collected_at INTEGER NOT NULL, UNIQUE(platform, content_id, metric_date))",
+    "CREATE TABLE IF NOT EXISTS automation_admin_sessions (admin_id TEXT PRIMARY KEY, session_json TEXT NOT NULL, expires_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS automation_recurring_messages (id TEXT PRIMARY KEY, title TEXT NOT NULL, body_ar TEXT, body_en TEXT, language_mode TEXT NOT NULL DEFAULT 'ar' CHECK(language_mode IN ('ar','en','both')), times_per_day INTEGER NOT NULL CHECK(times_per_day BETWEEN 1 AND 8), send_times_json TEXT NOT NULL, timezone TEXT NOT NULL DEFAULT 'Asia/Baghdad', share_enabled INTEGER NOT NULL DEFAULT 1 CHECK(share_enabled IN (0,1)), active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), next_run_at INTEGER NOT NULL, last_sent_at INTEGER, sent_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_automation_recurring_due ON automation_recurring_messages(active, next_run_at)",
+    "CREATE TABLE IF NOT EXISTS automation_recurring_runs (id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL REFERENCES automation_recurring_messages(id) ON DELETE CASCADE, slot_at INTEGER NOT NULL, sent_at INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('sent','failed')), telegram_message_id TEXT, error TEXT, UNIQUE(schedule_id, slot_at))",
+    "CREATE INDEX IF NOT EXISTS idx_automation_recurring_history ON automation_recurring_runs(schedule_id, sent_at DESC)"
+  ];
+  try {
+    for (const sql of statements) await env.DB.prepare(sql).run();
+    H4_AUTOMATION_APP_SCHEMA_READY = true;
+    return true;
+  } catch (error) {
+    console.error("Automation schema initialization failed:", error?.message || error);
+    return false;
+  }
+}
+
+async function getAutomationAdminState(env, adminId) {
+  if (!(await ensureAutomationAppSchema(env))) return null;
+  const row = await d1First(env, "SELECT session_json, expires_at FROM automation_admin_sessions WHERE admin_id=?", String(adminId));
+  if (!row) return null;
+  if (Number(row.expires_at || 0) < Date.now()) {
+    await d1Run(env, "DELETE FROM automation_admin_sessions WHERE admin_id=?", String(adminId));
+    return null;
+  }
+  try { return JSON.parse(row.session_json); } catch { return null; }
+}
+
+async function setAutomationAdminState(env, adminId, state) {
+  if (!(await ensureAutomationAppSchema(env))) throw new Error("Automation D1 storage is unavailable");
+  const now = Date.now();
+  await env.DB.prepare("INSERT INTO automation_admin_sessions(admin_id,session_json,expires_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(admin_id) DO UPDATE SET session_json=excluded.session_json,expires_at=excluded.expires_at,updated_at=excluded.updated_at")
+    .bind(String(adminId), JSON.stringify(state), now + 20 * 60 * 1000, now).run();
+}
+
+async function clearAutomationAdminState(env, adminId) {
+  if (d1Available(env)) await d1Run(env, "DELETE FROM automation_admin_sessions WHERE admin_id=?", String(adminId));
+}
+
+function isAllowedPubgSourceUrl(value) {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    return url.protocol === "https:" && !url.username && !url.password &&
+      (host === "pubgmobile.com" || host.endsWith(".pubgmobile.com"));
+  } catch { return false; }
+}
+
+function automationHtmlText(value) {
+  return String(value || "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/\s+/g, " ")
+    .replace(/\s+([.,!?،؛:])/g, "$1")
+    .trim();
+}
+
+function automationMetaDescription(html) {
+  const patterns = [
+    /<meta\b[^>]*(?:property|name)=["']og:description["'][^>]*content=["']([^"']*)["'][^>]*>/i,
+    /<meta\b[^>]*content=["']([^"']*)["'][^>]*(?:property|name)=["']og:description["'][^>]*>/i,
+    /<meta\b[^>]*name=["']description["'][^>]*content=["']([^"']*)["'][^>]*>/i
+  ];
+  for (const re of patterns) {
+    const match = String(html || "").match(re);
+    if (match?.[1]) return automationHtmlText(match[1]).slice(0, 3000);
+  }
+  return "";
+}
+
+function isAllowedGamingPromoText(text) {
+  const unsafe = /\b(wall[\s-]?hack|aimbot|cheat(?:s|ing)?|hack(?:s|ing)?|no[\s-]?recoil|mod[\s-]?menu|injector|undetected|bypass|esp)\b|كشف.{0,12}حيط|بدون.{0,8}جدار|هيد.{0,12}(?:كامل|كل الجسم)|هاك|تهكير|غش|ايم ?بوت|ايمبوت|مود منيو|تصويب تلقائي|سكربت/i;
+  return !unsafe.test(String(text || ""));
+}
+
+function parseRecurringTimes(value) {
+  const raw = Array.isArray(value) ? value : String(value || "").split(",");
+  const times = raw.map(item => String(item).trim()).filter(Boolean);
+  if (!times.length || times.length > H4_RECURRING_MAX_PER_DAY) return null;
+  if (times.some(item => !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(item))) return null;
+  const unique = [...new Set(times)].sort();
+  return unique.length === times.length ? unique : null;
+}
+
+function nextRecurringTimestamp(times, afterMs = Date.now()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Baghdad", year: "numeric", month: "2-digit", day: "2-digit"
+  }).formatToParts(new Date(afterMs));
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  const year = Number(values.year), month = Number(values.month), day = Number(values.day);
+  for (let offset = 0; offset < 3; offset++) {
+    const date = new Date(Date.UTC(year, month - 1, day + offset));
+    for (const time of times) {
+      const [hour, minute] = time.split(":").map(Number);
+      const candidate = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), hour - 3, minute);
+      if (candidate > afterMs) return candidate;
+    }
+  }
+  throw new Error("Could not calculate next recurring send time");
+}
+
+function recurringShareUrl(language) {
+  const shareText = language === "en"
+    ? "Follow Files Tanjiro for PUBG MOBILE updates and guides."
+    : "تابع قناة ملفات تانجيرو للتحديثات والشروحات ومحتوى اللاعبين.";
+  return "https://t.me/share/url?url=" + encodeURIComponent(CHANNEL_URL) + "&text=" + encodeURIComponent(shareText);
+}
+
+function recurringKeyboard(language, shareEnabled = true) {
+  const buttons = [[{ text: language === "en" ? "Open channel" : "فتح القناة", url: CHANNEL_URL }]];
+  if (shareEnabled) buttons.push([{ text: language === "en" ? "Share channel" : "شارك القناة", url: recurringShareUrl(language) }]);
+  buttons.push([{ text: language === "en" ? "Get content from the bot" : "الحصول على المحتوى من البوت", url: "https://t.me/" + BOT_USERNAME }]);
+  return { inline_keyboard: buttons };
+}
+
+async function showRecurringMessages(env, screen) {
+  if (!(await ensureAutomationAppSchema(env))) return render(env, screen, "مركز الرسائل الدورية يحتاج ربط قاعدة D1 باسم DB. لم يتم استخدام KV كبديل.");
+  const rows = await d1All(env, "SELECT id,title,language_mode,times_per_day,send_times_json,active,next_run_at,sent_count FROM automation_recurring_messages ORDER BY created_at DESC LIMIT 25");
+  const keyboard = (rows || []).map(row => [{
+    text: (row.active ? "🟢 " : "⏸️ ") + row.title.slice(0, 38) + " — " + row.times_per_day + "× يومياً",
+    callback_data: "auto_msg_view:" + row.id
+  }]);
+  keyboard.unshift([{ text: "➕ إضافة رسالة دورية", callback_data: "auto_msg_add" }]);
+  keyboard.push([{ text: "⬅️ لوحة الإدارة", callback_data: "adm" }]);
+  return render(env, screen, "🗓️ الرسائل الدورية\nكل رسالة لها أوقات محددة بتوقيت بغداد وعدد مرات إرسال يومي. الجدولة محفوظة في D1 ولا تستخدم KV.list().\n\nالرسائل: " + (rows || []).length, { inline_keyboard: keyboard });
+}
+
+async function showRecurringMessage(env, screen, id) {
+  if (!(await ensureAutomationAppSchema(env))) return showRecurringMessages(env, screen);
+  const row = await d1First(env, "SELECT * FROM automation_recurring_messages WHERE id=?", String(id));
+  if (!row) return render(env, screen, "الرسالة غير موجودة.", { inline_keyboard: [[{ text: "⬅️ الرسائل الدورية", callback_data: "auto_messages" }]] });
+  let times = [];
+  try { times = JSON.parse(row.send_times_json || "[]"); } catch {}
+  const mode = row.language_mode === "both" ? "عربي + إنكليزي" : row.language_mode === "en" ? "English" : "عربي";
+  const status = row.active ? "مفعّلة" : "متوقفة";
+  const next = new Date(Number(row.next_run_at)).toLocaleString("en-GB", { timeZone: "Asia/Baghdad" });
+  const body = [row.body_ar ? "العربي: " + row.body_ar : "", row.body_en ? "الإنكليزي: " + row.body_en : ""].filter(Boolean).join("\n\n");
+  return render(env, screen,
+    "📝 " + row.title + "\nالحالة: " + status + "\nاللغة: " + mode +
+    "\nمرات الإرسال يومياً: " + row.times_per_day + "\nالأوقات: " + times.join("، ") +
+    "\nالإرسال القادم: " + next + "\nعدد الإرسالات: " + Number(row.sent_count || 0) +
+    "\nالمشاركة: " + (row.share_enabled ? "مفعّلة" : "متوقفة") + "\n\n" + body.slice(0, 1800),
+    { inline_keyboard: [
+      [{ text: row.active ? "⏸️ إيقاف مؤقت" : "▶️ تفعيل", callback_data: "auto_msg_toggle:" + id }],
+      [{ text: "✏️ تعديل العربي", callback_data: "auto_msg_edit_ar:" + id }, { text: "✏️ تعديل الإنكليزي", callback_data: "auto_msg_edit_en:" + id }],
+      [{ text: "🕒 تعديل الأوقات", callback_data: "auto_msg_edit_times:" + id }],
+      [{ text: row.share_enabled ? "إيقاف زر المشاركة" : "تفعيل زر المشاركة", callback_data: "auto_msg_share:" + id }],
+      [{ text: "عرض سجل الإرسال", callback_data: "auto_msg_history:" + id }],
+      [{ text: "🗑️ حذف الرسالة", callback_data: "auto_msg_deleteask:" + id }],
+      [{ text: "⬅️ الرسائل الدورية", callback_data: "auto_messages" }]
+    ] });
+}
+
+async function beginRecurringMessage(env, screen) {
+  if (!(await ensureAutomationAppSchema(env))) return showRecurringMessages(env, screen);
+  await setAutomationAdminState(env, screen.userId, { action: "auto_msg_title" });
+  return render(env, screen, "أرسل اسماً داخلياً للرسالة حتى تميّزها بقائمة الإدارة:");
+}
+
+async function askRecurringTimes(env, screen, state) {
+  await setAutomationAdminState(env, screen.userId, { ...state, action: "auto_msg_times" });
+  return render(env, screen, "حدد أوقات الإرسال بتوقيت بغداد، مفصولة بفواصل. كل وقت يعني إرسالاً واحداً يومياً.\nمثال لثلاث مرات: 09:00, 15:00, 21:00\nالحد الأعلى 8 مرات باليوم.");
+}
+
+async function handleAutomationAdminMessage(env, message, state) {
+  const userId = message.from.id;
+  const screen = { userId, chatId: message.chat.id, messageId: null };
+  const text = String(message.text || "").trim();
+  if (text === "/cancel") {
+    await clearAutomationAdminState(env, userId);
+    return showContentCenter(env, screen);
+  }
+  if (!text) return render(env, screen, "أرسل نصاً فقط. أرسل /cancel لإلغاء العملية.");
+  if (state.action === "auto_msg_title") {
+    if (text.length < 2 || text.length > 80) return render(env, screen, "اسم الرسالة لازم يكون من 2 إلى 80 حرفاً.");
+    await setAutomationAdminState(env, userId, { action: "auto_msg_body_ar", title: text });
+    return render(env, screen, "أرسل نص الرسالة بالعربي. خلي النص طبيعي ومباشر، بدون وعود غير مؤكدة أو مبالغات.");
+  }
+  if (state.action === "auto_msg_body_ar") {
+    if (text.length > 3000) return render(env, screen, "النص طويل. الحد 3000 حرف.");
+    if (!isAllowedGamingPromoText(text)) return render(env, screen, "هذا النص يتضمن ترويجاً للغش أو أدوات تمنح أفضلية غير عادلة. استخدم رسالة عن تحديثات أو شروحات أو محتوى مشروع.");
+    await setAutomationAdminState(env, userId, { ...state, body_ar: text, action: "auto_msg_language" });
+    return render(env, screen, "حدد لغة الرسالة:", { inline_keyboard: [
+      [{ text: "عربي فقط", callback_data: "auto_msg_lang:ar" }],
+      [{ text: "English only", callback_data: "auto_msg_lang:en" }],
+      [{ text: "عربي + إنكليزي", callback_data: "auto_msg_lang:both" }]
+    ] });
+  }
+  if (state.action === "auto_msg_body_en") {
+    if (text.length > 3000) return render(env, screen, "The English text is too long. Maximum 3000 characters.");
+    if (!isAllowedGamingPromoText(text)) return render(env, screen, "This text promotes cheats or unfair-advantage tools. Use legitimate updates, guides, and player content.");
+    return askRecurringTimes(env, screen, { ...state, body_en: text });
+  }
+  if (state.action === "auto_msg_times" || state.action === "auto_msg_edit_times") {
+    const times = parseRecurringTimes(text);
+    if (!times) return render(env, screen, "صيغة الأوقات غير صحيحة. استخدم HH:MM مثل 09:00, 15:00. من 1 إلى 8 أوقات مختلفة.");
+    const nextAt = nextRecurringTimestamp(times, Date.now());
+    if (state.action === "auto_msg_edit_times") {
+      await env.DB.prepare("UPDATE automation_recurring_messages SET send_times_json=?,times_per_day=?,next_run_at=?,updated_at=?,last_error=NULL WHERE id=?")
+        .bind(JSON.stringify(times), times.length, nextAt, Date.now(), String(state.scheduleId)).run();
+      await clearAutomationAdminState(env, userId);
+      return showRecurringMessage(env, screen, state.scheduleId);
+    }
+    const id = makeId("rm");
+    await env.DB.prepare("INSERT INTO automation_recurring_messages(id,title,body_ar,body_en,language_mode,times_per_day,send_times_json,timezone,share_enabled,active,next_run_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,1,?,?,?)")
+      .bind(id, state.title, state.body_ar || null, state.body_en || null, state.language_mode || "ar", times.length, JSON.stringify(times), "Asia/Baghdad", nextAt, Date.now(), Date.now()).run();
+    await clearAutomationAdminState(env, userId);
+    return render(env, screen, "تم حفظ الرسالة الدورية. عدد الإرسالات اليومي: " + times.length + ". لن تُرسل قبل أقرب وقت تحدده.", { inline_keyboard: [
+      [{ text: "إدارة الرسالة", callback_data: "auto_msg_view:" + id }],
+      [{ text: "الرسائل الدورية", callback_data: "auto_messages" }]
+    ] });
+  }
+  if (state.action === "auto_msg_edit_ar" || state.action === "auto_msg_edit_en") {
+    if (text.length > 3000) return render(env, screen, "النص طويل. الحد 3000 حرف.");
+    if (!isAllowedGamingPromoText(text)) return render(env, screen, "لا يمكن حفظ ترويج للغش أو أدوات تمنح أفضلية غير عادلة.");
+    const column = state.action === "auto_msg_edit_ar" ? "body_ar" : "body_en";
+    await env.DB.prepare("UPDATE automation_recurring_messages SET " + column + "=?,updated_at=? WHERE id=?")
+      .bind(text, Date.now(), String(state.scheduleId)).run();
+    await clearAutomationAdminState(env, userId);
+    return showRecurringMessage(env, screen, state.scheduleId);
+  }
+  return render(env, screen, "انتهت جلسة الإدارة. افتح مركز المحتوى من جديد.");
+}
+
+async function showContentCenter(env, screen) {
+  if (!(await ensureAutomationAppSchema(env))) return render(env, screen, "مركز المحتوى يحتاج قاعدة D1 باسم DB. لم يتم حفظ أي بيانات في KV.");
+  const counts = await d1First(env, "SELECT (SELECT COUNT(*) FROM automation_ideas WHERE status='new') AS ideas, (SELECT COUNT(*) FROM automation_content_jobs WHERE status='draft') AS drafts, (SELECT COUNT(*) FROM automation_content_jobs WHERE status='approved') AS approved, (SELECT COUNT(*) FROM automation_content_jobs WHERE status='published') AS published");
+  const aiReady = Boolean(env?.AI?.run);
+  return render(env, screen,
+    "🧠 مركز المحتوى\nالأفكار الجديدة: " + Number(counts?.ideas || 0) +
+    "\nالمسودات بانتظار المراجعة: " + Number(counts?.drafts || 0) +
+    "\nالمعتمدة: " + Number(counts?.approved || 0) +
+    "\nالمنشورة: " + Number(counts?.published || 0) +
+    "\n\nWorkers AI: " + (aiReady ? "مرتبط" : "غير مربوط — أضف binding باسم AI في إعدادات Worker") +
+    "\nالتخزين: D1 فقط. جمع الأخبار لا يمسح KV.",
+    { inline_keyboard: [
+      [{ text: "🔎 جمع أخبار وأفكار PUBG", callback_data: "content_collect" }],
+      [{ text: "✍️ توليد مسودات عربية وإنكليزية", callback_data: "content_generate" }],
+      [{ text: "📄 مراجعة المسودات", callback_data: "content_drafts" }],
+      [{ text: "🗓️ الرسائل الترويجية الدورية", callback_data: "auto_messages" }],
+      [{ text: "⬅️ لوحة الإدارة", callback_data: "adm" }]
+    ] });
+}
+
+async function collectOfficialContentIdeas(env, maxItems = 25) {
+  if (!(await ensureAutomationAppSchema(env))) throw new Error("D1 storage is unavailable");
+  const response = await fetch(H4_AUTOMATION_INDEX_URL, {
+    method: "GET", redirect: "manual",
+    headers: { accept: "text/html,application/xhtml+xml" }
+  });
+  if (!response.ok) throw new Error("Official PUBG MOBILE site returned HTTP " + response.status);
+  const html = await response.text();
+  const anchors = html.match(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi) || [];
+  const found = new Map();
+  for (const anchor of anchors) {
+    const href = anchor.match(/href=["']([^"']+)["']/i)?.[1];
+    if (!href) continue;
+    let url;
+    try { url = new URL(href.replace(/&amp;/g, "&"), H4_AUTOMATION_INDEX_URL).href; } catch { continue; }
+    if (!isAllowedPubgSourceUrl(url)) continue;
+    const title = automationHtmlText(anchor).slice(0, 240);
+    if (title.length < 8) continue;
+    if (!/(news|event|update|announcement|version|patch|esports|notice|إعلان|تحديث)/i.test(title + " " + url)) continue;
+    const normalized = url.split("#")[0].replace(/\/$/, "");
+    if (!found.has(normalized)) found.set(normalized, { title, url: normalized });
+    if (found.size >= maxItems) break;
+  }
+  let inserted = 0;
+  for (const item of found.values()) {
+    const id = makeId("idea");
+    const result = await env.DB.prepare("INSERT OR IGNORE INTO automation_ideas(id,source_name,source_url,discovered_at,topic,summary,factual_notes_json,rights_status,status,dedupe_key) VALUES(?,?,?,?,?,?,?,?,?,?)")
+      .bind(id, "PUBG MOBILE official", item.url, Date.now(), item.title, "", JSON.stringify([{ title: item.title, url: item.url }]), "unknown", "new", item.url.toLowerCase()).run();
+    inserted += Number(result?.meta?.changes || 0);
+  }
+  return { discovered: found.size, inserted };
+}
+
+function parseAutomationJson(value) {
+  const raw = String(value || "").trim().replace(/^\uFEFF/, "");
+  const clean = raw.replace(/^\x60{3}(?:json)?\s*/i, "").replace(/\s*\x60{3}$/, "");
+  try { return JSON.parse(clean); } catch {
+    const start = clean.indexOf("{"), end = clean.lastIndexOf("}");
+    if (start < 0 || end <= start) throw new Error("AI did not return valid JSON");
+    return JSON.parse(clean.slice(start, end + 1));
+  }
+}
+
+async function makeBilingualContentDraft(env, idea) {
+  if (!env?.AI?.run) throw new Error("Workers AI binding AI is not configured");
+  let sourceSummary = String(idea.summary || "");
+  let articleText = "";
+  if (idea.source_url && isAllowedPubgSourceUrl(idea.source_url)) {
+    const response = await fetch(idea.source_url, { method: "GET", redirect: "manual", headers: { accept: "text/html" } });
+    if (response.ok) {
+      const html = await response.text();
+      sourceSummary = automationMetaDescription(html) || sourceSummary;
+      articleText = automationHtmlText(html).slice(0, 7000);
+    }
+  }
+  const prompt = [
+    "You are a human-sounding gaming community editor for H4_T3, not an AI marketing writer.",
+    "Write two independent short social posts based only on the official source facts below.",
+    "Return JSON only: {\"ar\":{\"title\":\"\",\"body\":\"\",\"hashtags\":[]},\"en\":{\"title\":\"\",\"body\":\"\",\"hashtags\":[]},\"editor_note\":\"\"}.",
+    "Arabic: natural Iraqi dialect, understandable across Iraq, not forced slang and not formal press-release Arabic.",
+    "English: natural for international players; write independently, do not translate literally.",
+    "Avoid canned openings, filler, generic hype, fake urgency, decorative punctuation, repeated templates, hashtag stuffing, and emoji strings. Zero emojis is preferred; at most one relevant emoji.",
+    "Use practical player interests only when supported: actual updates, maps, modes, events, legitimate rewards, settings, performance, and useful gameplay guides.",
+    "Never invent dates, rewards, features, regional availability, official confirmation, or details missing from the source. Label unconfirmed claims clearly or leave them out.",
+    "Never promote cheats, wallhacks, aimbots, mods, bypasses, account theft, or tools that give an unfair advantage.",
+    "Do not claim H4_T3 is affiliated with PUBG MOBILE. Do not copy long passages.",
+    "Keep both posts concise. editor_note must list facts that need human verification before publishing.",
+    "SOURCE TITLE: " + String(idea.topic || "").slice(0, 240),
+    "SOURCE URL: " + String(idea.source_url || "").slice(0, 1000),
+    "SOURCE DESCRIPTION: " + sourceSummary.slice(0, 2500),
+    "EXTRACTED ARTICLE TEXT: " + articleText
+  ].join("\n");
+  const model = String(env.AI_MODEL || H4_AUTOMATION_DEFAULT_MODEL);
+  const result = await env.AI.run(model, { prompt, temperature: 0.55, max_tokens: 1700 });
+  const output = typeof result === "string" ? result : (result?.response || result?.output_text || result?.output || "");
+  const parsed = parseAutomationJson(output);
+  for (const key of ["ar", "en"]) {
+    if (!parsed[key] || !String(parsed[key].title || "").trim() || !String(parsed[key].body || "").trim()) throw new Error("AI draft is missing " + key + " title or body");
+    parsed[key].title = String(parsed[key].title).trim().slice(0, 240);
+    parsed[key].body = String(parsed[key].body).trim().slice(0, 3000);
+    parsed[key].hashtags = Array.isArray(parsed[key].hashtags) ? parsed[key].hashtags.map(x => String(x).trim()).filter(Boolean).slice(0, 5) : [];
+    if (!isAllowedGamingPromoText(parsed[key].title + "\n" + parsed[key].body)) throw new Error("AI output contained promotion for cheats or unfair-advantage tools");
+  }
+  return { ar: parsed.ar, en: parsed.en, editor_note: String(parsed.editor_note || "").slice(0, 1000) };
+}
+
+async function generatePendingContentDrafts(env, limit = 3) {
+  if (!(await ensureAutomationAppSchema(env))) throw new Error("D1 storage is unavailable");
+  if (!env?.AI?.run) throw new Error("Workers AI binding AI is not configured. Add it in the Worker Settings > Bindings.");
+  const ideas = await d1All(env, "SELECT i.* FROM automation_ideas i LEFT JOIN automation_content_jobs j ON j.idea_id=i.id WHERE i.status='new' AND j.id IS NULL ORDER BY i.discovered_at DESC LIMIT ?", Math.max(1, Math.min(5, Number(limit) || 3)));
+  let created = 0;
+  const errors = [];
+  for (const idea of ideas || []) {
+    try {
+      const bilingual = await makeBilingualContentDraft(env, idea);
+      const id = makeId("post");
+      const now = Date.now();
+      await env.DB.prepare("INSERT INTO automation_content_jobs(id,idea_id,title,script_text,language,dialect,format,bilingual_content_json,editor_note,source_name,source_url,style_profile,status,approval_required,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(id, idea.id, bilingual.ar.title, bilingual.ar.body, "ar+en", "iraqi", "short_vertical", JSON.stringify({ ar: bilingual.ar, en: bilingual.en }), bilingual.editor_note, idea.source_name, idea.source_url, "iraqi_gaming_natural", "draft", 1, now, now).run();
+      await d1Run(env, "UPDATE automation_ideas SET status='selected' WHERE id=? AND status='new'", idea.id);
+      created++;
+    } catch (error) {
+      errors.push(String(idea.topic || idea.id) + ": " + String(error?.message || error).slice(0, 200));
+      await d1Run(env, "UPDATE automation_ideas SET summary=CASE WHEN summary='' THEN 'تعذر توليد المسودة؛ أعد المحاولة بعد التحقق من المصدر.' ELSE summary END WHERE id=?", idea.id);
+    }
+  }
+  return { found: (ideas || []).length, created, errors };
+}
+
+async function showContentDraftList(env, screen) {
+  if (!(await ensureAutomationAppSchema(env))) return showContentCenter(env, screen);
+  const rows = await d1All(env, "SELECT id,title,source_name,created_at FROM automation_content_jobs WHERE status='draft' AND approval_required=1 ORDER BY created_at DESC LIMIT 20");
+  const keyboard = (rows || []).map(row => [{ text: row.title.slice(0, 42), callback_data: "content_draft:" + row.id }]);
+  keyboard.push([{ text: "⬅️ مركز المحتوى", callback_data: "content_center" }]);
+  return render(env, screen, (rows || []).length ? "المسودات التي تحتاج مراجعة. افتح كل مسودة حتى تقرأ النسختين:" : "ماكو مسودات بانتظار المراجعة حالياً.", { inline_keyboard: keyboard });
+}
+
+async function showContentDraft(env, screen, id) {
+  if (!(await ensureAutomationAppSchema(env))) return showContentCenter(env, screen);
+  const row = await d1First(env, "SELECT * FROM automation_content_jobs WHERE id=? AND status='draft' AND approval_required=1", String(id));
+  if (!row) return render(env, screen, "المسودة غير موجودة أو تمت مراجعتها.", { inline_keyboard: [[{ text: "⬅️ المسودات", callback_data: "content_drafts" }]] });
+  let content;
+  try { content = JSON.parse(row.bilingual_content_json || "{}"); } catch { content = {}; }
+  const ar = content.ar || {}, en = content.en || {};
+  const text = "المصدر: " + String(row.source_name || "PUBG MOBILE") + "\n" + String(row.source_url || "") +
+    "\n\n🇮🇶 " + String(ar.title || row.title || "") + "\n" + String(ar.body || row.script_text || "").slice(0, 1300) +
+    "\n\nEN: " + String(en.title || "") + "\n" + String(en.body || "").slice(0, 1000) +
+    "\n\nملاحظات التحقق: " + String(row.editor_note || "لا توجد").slice(0, 500);
+  return render(env, screen, text.slice(0, 3900), { inline_keyboard: [
+    [{ text: "✅ اعتماد ونشر العربي", callback_data: "content_use:" + id + ":ar" }],
+    [{ text: "✅ اعتماد ونشر الإنكليزي", callback_data: "content_use:" + id + ":en" }],
+    [{ text: "رفض المسودة", callback_data: "content_reject:" + id }],
+    [{ text: "⬅️ المسودات", callback_data: "content_drafts" }]
+  ] });
+}
+
+async function recordAutomationCampaignPublication(env, campaign) {
+  const jobId = campaign?.automationJobId;
+  if (!jobId || !d1Available(env)) return;
+  const sent = campaign.channelSent === true && campaign.completed === true;
+  const status = sent ? "published" : campaign.status === "paused_error" ? "retry" : campaign.channelFailed ? "failed" : "pending";
+  const now = Date.now();
+  await d1Run(env, "INSERT INTO automation_publications(id,job_id,platform,status,published_at,created_at,updated_at,last_error) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(job_id,platform) DO UPDATE SET status=excluded.status,published_at=excluded.published_at,updated_at=excluded.updated_at,last_error=excluded.last_error",
+    String(campaign.id), String(jobId), "telegram", status, sent ? now : null, now, now, campaign.lastError || null);
+  if (sent) await d1Run(env, "UPDATE automation_content_jobs SET status='published',updated_at=? WHERE id=? AND status IN ('approved','queued','ready')", now, String(jobId));
+}
+
+async function beginApprovedContentCampaign(env, screen, id, language) {
+  const row = await d1First(env, "SELECT * FROM automation_content_jobs WHERE id=? AND status='draft' AND approval_required=1", String(id));
+  if (!row) return render(env, screen, "المسودة لم تعد بانتظار المراجعة.");
+  let content;
+  try { content = JSON.parse(row.bilingual_content_json || "{}"); } catch { content = {}; }
+  const selected = language === "en" ? content.en : content.ar;
+  if (!selected?.body || !selected?.title) return render(env, screen, "النسخة المطلوبة غير مكتملة.");
+  const text = [selected.title, selected.body, (selected.hashtags || []).join(" "), "المصدر: " + String(row.source_url || "")].filter(Boolean).join("\n\n");
+  if (!isAllowedGamingPromoText(text)) return render(env, screen, "المحتوى يحتوي على ترويج للغش أو أدوات تمنح أفضلية غير عادلة، لذلك لم يتم اعتماده.");
+  if (!(await canPostToChannel(env))) return render(env, screen, "البوت يحتاج صلاحية نشر في قناة @H4_T3 قبل اعتماد المنشور.");
+  const now = Date.now();
+  const reviewer = String(screen.userId);
+  const updated = await env.DB.prepare("UPDATE automation_content_jobs SET status='approved',approved_by=?,approved_at=?,updated_at=? WHERE id=? AND status='draft' AND approval_required=1")
+    .bind(reviewer, now, now, String(id)).run();
+  if (Number(updated?.meta?.changes || 0) < 1) return render(env, screen, "تمت مراجعة هذه المسودة مسبقاً.");
+  const shareText = language === "en" ? "Follow Files Tanjiro for PUBG MOBILE updates and guides." : "تابع قناة ملفات تانجيرو للتحديثات والشروحات ومحتوى اللاعبين.";
+  const campaign = {
+    id: makeId("ad"), automationJobId: String(id), type: "text", target: "channel",
+    text, status: "draft", createdAt: now,
+    buttons: [
+      { text: language === "en" ? "Share channel" : "شارك القناة", url: "https://t.me/share/url?url=" + encodeURIComponent(CHANNEL_URL) + "&text=" + encodeURIComponent(shareText) },
+      { text: language === "en" ? "Get content from bot" : "الحصول على المحتوى", url: "https://t.me/" + BOT_USERNAME }
+    ]
+  };
+  return showCampaignPreview(env, screen, campaign, false);
+}
+
+async function showRecurringMessageHistory(env, screen, id) {
+  const rows = await d1All(env, "SELECT sent_at,status,error FROM automation_recurring_runs WHERE schedule_id=? ORDER BY sent_at DESC LIMIT 10", String(id));
+  const text = (rows || []).map((row, index) => (index + 1) + ". " +
+    new Date(Number(row.sent_at)).toLocaleString("en-GB", { timeZone: "Asia/Baghdad" }) + " — " +
+    row.status + (row.error ? " — " + String(row.error).slice(0, 100) : "")).join("\n");
+  return render(env, screen, text || "لا توجد إرسالات مسجلة بعد.", { inline_keyboard: [[{ text: "⬅️ إدارة الرسالة", callback_data: "auto_msg_view:" + id }]] });
+}
+
+async function processRecurringMessageSchedules(env, now = Date.now()) {
+  if (!(await ensureAutomationAppSchema(env))) return;
+  const lockOwner = "recurring:" + now + ":" + Math.random().toString(36).slice(2);
+  if (!(await acquireD1Lock(env, "automation_recurring_scheduler", lockOwner, now, 90000))) return;
+  try {
+    const due = await d1All(env, "SELECT * FROM automation_recurring_messages WHERE active=1 AND next_run_at<=? ORDER BY next_run_at ASC LIMIT 5", now);
+    for (const row of due || []) {
+      let times;
+      try { times = parseRecurringTimes(JSON.parse(row.send_times_json || "[]")); } catch { times = null; }
+      if (!times) {
+        await d1Run(env, "UPDATE automation_recurring_messages SET active=0,last_error=?,updated_at=? WHERE id=?", "invalid_schedule_times", now, row.id);
+        continue;
+      }
+      const slotAt = Number(row.next_run_at);
+      const nextAt = nextRecurringTimestamp(times, Math.max(now, slotAt));
+      const claim = await env.DB.prepare("UPDATE automation_recurring_messages SET next_run_at=?,updated_at=? WHERE id=? AND active=1 AND next_run_at=?")
+        .bind(nextAt, now, String(row.id), slotAt).run();
+      if (Number(claim?.meta?.changes || 0) < 1) continue;
+      const ar = String(row.body_ar || "").trim(), en = String(row.body_en || "").trim();
+      const messageText = row.language_mode === "both" ? ar + "\n\n" + en : row.language_mode === "en" ? en : ar;
+      if (!messageText || !isAllowedGamingPromoText(messageText)) {
+        await d1Run(env, "UPDATE automation_recurring_messages SET last_error=?,updated_at=? WHERE id=?", "empty_or_disallowed_promo_text", Date.now(), row.id);
+        await d1Run(env, "INSERT OR IGNORE INTO automation_recurring_runs(id,schedule_id,slot_at,sent_at,status,error) VALUES(?,?,?,?,?,?)",
+          makeId("run"), row.id, slotAt, Date.now(), "failed", "empty_or_disallowed_promo_text");
+        continue;
+      }
+      const language = row.language_mode === "en" ? "en" : "ar";
+      const result = await tg(env, "sendMessage", {
+        chat_id: CHANNEL,
+        text: messageText.slice(0, 3900),
+        reply_markup: recurringKeyboard(language, Boolean(row.share_enabled))
+      });
+      const sentAt = Date.now();
+      const ok = Boolean(result?.ok);
+      await d1Run(env, "INSERT OR IGNORE INTO automation_recurring_runs(id,schedule_id,slot_at,sent_at,status,telegram_message_id,error) VALUES(?,?,?,?,?,?,?)",
+        makeId("run"), row.id, slotAt, sentAt, ok ? "sent" : "failed", result?.result?.message_id ? String(result.result.message_id) : null, ok ? null : String(result?.description || "telegram_send_failed").slice(0, 400));
+      if (ok) {
+        await d1Run(env, "UPDATE automation_recurring_messages SET last_sent_at=?,sent_count=sent_count+1,last_error=NULL,updated_at=? WHERE id=?", sentAt, sentAt, row.id);
+      } else {
+        await d1Run(env, "UPDATE automation_recurring_messages SET last_error=?,updated_at=? WHERE id=?", String(result?.description || "telegram_send_failed").slice(0, 400), sentAt, row.id);
+        await monitorLog(env, "medium", "publishing", "recurring_message_failed", String(result?.description || "Telegram send failed"), { operation_id: row.id });
+      }
+    }
+  } catch (error) {
+    console.error("Recurring message scheduler failed:", error?.message || error);
+    await notifyIfKvQuota(env, error, "recurring_message_scheduler");
+    await monitorLog(env, "medium", "publishing", "recurring_scheduler_error", error?.message || String(error));
+  } finally {
+    await releaseD1Lock(env, "automation_recurring_scheduler", lockOwner);
+  }
+}
+
 async function showAdmin(env, screen) {
   return render(env, screen, "⚙️ لوحة الإدارة", {
     inline_keyboard: [
