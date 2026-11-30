@@ -4,6 +4,7 @@ import {
   createDraftJob,
   listDraftsForReview,
   reviewDraft,
+  runEditorialCycle,
   saveIdeas
 } from "./content-store.mjs";
 
@@ -93,4 +94,53 @@ test("review updates only a pending draft", async () => {
   const rejected = await reviewDraft(db, { jobId: "job-2", decision: "reject", reviewerId: "admin-1", reason: "Check source" });
   assert.deepEqual(rejected, { changed: true, status: "rejected" });
   await assert.rejects(reviewDraft(db, { jobId: "job-1", decision: "publish", reviewerId: "admin-1" }), /Decision must be/);
+});
+
+test("runs a full isolated collection-to-bilingual-draft cycle", async () => {
+  const db = fakeDb();
+  db.prepare = function(sql) {
+    return {
+      bind(...values) {
+        return {
+          async run() {
+            db.calls.push({ sql, values });
+            return { meta: { changes: 1 } };
+          },
+          async all() {
+            db.calls.push({ sql, values });
+            return { results: [{
+              id: "idea-1",
+              source_name: "PUBG MOBILE",
+              source_url: "https://www.pubgmobile.com/news/47",
+              topic: "V4.7 Update Announcement",
+              summary: "A new update was announced."
+            }] };
+          },
+          async first() {
+            db.calls.push({ sql, values });
+            return { id: "idea-1" };
+          }
+        };
+      }
+    };
+  };
+  let nextId = 0;
+  const result = await runEditorialCycle(db, {
+    sources: [{ name: "official", type: "html", url: "https://www.pubgmobile.com/en-US/home.shtml" }],
+    fetchImpl: async () => new Response('<a href="/news/47">V4.7 Update Announcement</a>', { status: 200 }),
+    generateText: async () => JSON.stringify({
+      ar: { title: "تحديث 4.7", body: "هاي أهم التفاصيل للاعبين.", hashtags: ["#PUBGM"] },
+      en: { title: "Update 4.7", body: "Here are the key details for players.", hashtags: ["#PUBGMOBILE"] },
+      editor_note: "Confirm rollout timing."
+    }),
+    idFactory: () => "test-id-" + (++nextId),
+    now: 1000,
+    maxDrafts: 2
+  });
+  assert.equal(result.discovered, 1);
+  assert.equal(result.draftsCreated, 1);
+  assert.equal(result.draftJobs[0].status, "draft");
+  assert.equal(result.draftJobs[0].approvalRequired, true);
+  assert.equal(db.calls.some(call => /INSERT INTO automation_content_jobs/.test(call.sql)), true);
+  assert.equal(db.calls.some(call => /UPDATE automation_ideas SET status='selected'/.test(call.sql)), true);
 });
